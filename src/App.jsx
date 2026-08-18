@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useMemo } from "react";
 import {
   Flame, Sun, Moon, ChefHat, Store, Car, ShoppingBag, QrCode, Clock, Bell,
   Star, Plus, Minus, Check, ArrowRight, Play, Pause, LogOut, ClipboardList,
-  User, Hash, Receipt, Trash2, ChevronRight, ChevronLeft, ShieldCheck, Users,
+  User, Hash, Receipt, Trash2, ChevronRight, ChevronLeft, ShieldCheck, Users, Eye, EyeOff,
   CircleAlert, MapPin, CheckCircle2, Soup, UserPlus, KeyRound, Wallet,
   Lock, Package, AlertTriangle, PackagePlus, X, Search, Printer,
   ImagePlus, UtensilsCrossed, Truck, Bike, Home, Phone, CreditCard, Banknote,
@@ -117,7 +117,7 @@ const playChime = () => {
     });
   } catch (_) {}
 };
-const clock = (ms) => new Date(ms).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+const clock = (ms) => new Date(ms).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", timeZone: "Asia/Karachi" });
 const MN = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const monthKey = (d) => { const x = new Date(d); return x.getFullYear() + "-" + String(x.getMonth() + 1).padStart(2, "0"); };
 const monthShort = (key) => { const [y, m] = key.split("-"); return MN[+m - 1]; };
@@ -170,10 +170,34 @@ const isYesterday = (ts) => ts >= dayStart(now()) - DAY && ts < dayStart(now());
 const isLast7 = (ts) => ts >= dayStart(now()) - 6 * DAY;
 const isThisMonth = (ts) => { const n = new Date(), d = new Date(ts); return d.getMonth() === n.getMonth() && d.getFullYear() === n.getFullYear(); };
 const isThisYear = (ts) => new Date(ts).getFullYear() === new Date().getFullYear();
+
+/* Shop opening hours (Pakistan time). openHour/closeHour are 24h numbers.
+   Default: 12:00 (noon) to 24:00 (midnight). If closeHour <= openHour the range
+   is treated as crossing midnight (e.g. 18–2 = 6pm to 2am next day). Admin can
+   override per branch via the meta doc's `hours` field. */
+const DEFAULT_HOURS = { open: 12, close: 24 };
+/* Current hour+minute in Pakistan, as a decimal (e.g. 13.5 = 1:30pm PKT),
+   regardless of the viewer's device timezone. */
+const pktHourNow = () => {
+  const parts = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Karachi", hour: "2-digit", minute: "2-digit", hour12: false }).formatToParts(new Date());
+  const h = +parts.find((p) => p.type === "hour").value;
+  const m = +parts.find((p) => p.type === "minute").value;
+  return (h === 24 ? 0 : h) + m / 60;
+};
+/* Is the shop within its opening hours right now? */
+const withinHours = (hours) => {
+  const o = hours?.open ?? DEFAULT_HOURS.open;
+  const c = hours?.close ?? DEFAULT_HOURS.close;
+  const t = pktHourNow();
+  if (c === 24) return t >= o;             // open until midnight
+  if (c <= o) return t >= o || t < c;      // crosses midnight
+  return t >= o && t < c;                   // same-day range
+};
+const fmtHour = (h) => { if (h === 24 || h === 0) return "12:00 AM"; const ampm = h < 12 ? "AM" : "PM"; const hr = h % 12 === 0 ? 12 : h % 12; return `${hr}:00 ${ampm}`; };
 /* Human label for a date-group header: "Today" / "Yesterday" / an actual
    date for anything older, so old and new orders never look like one
    undated pile. */
-const dayLabel = (ts) => isToday(ts) ? "Today" : isYesterday(ts) ? "Yesterday" : new Date(ts).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+const dayLabel = (ts) => isToday(ts) ? "Today" : isYesterday(ts) ? "Yesterday" : new Date(ts).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone: "Asia/Karachi" });
 
 const BRANCHES = [
   {
@@ -564,6 +588,8 @@ export default function App() {
   const [requests, setRequests] = useState(FIREBASE_READY ? [] : SEED_REQUESTS);
   const [menu, setMenu] = useState(SEED_MENU);   // menu always seeds (77 items); DB overrides if newer
   const [branchOpen, setBranchOpen] = useState({ g91: true, i8: true });
+  const [branchHidden, setBranchHidden] = useState({ g91: false, i8: false });
+  const [hours, setHours] = useState({ g91: { ...DEFAULT_HOURS }, i8: { ...DEFAULT_HOURS } });
   /* Once the owner runs the one-time "Go Live" reset, this becomes true and the
      reset panel disappears for good (it's saved in the database, so it stays
      hidden on every device and every login). */
@@ -571,7 +597,6 @@ export default function App() {
   const [toasts, setToasts] = useState([]);
   const [notifs, setNotifs] = useState([]);
   const [tick, setTick] = useState(0);
-  const [auto, setAuto] = useState(false);
   const pulse = useRef({});
   const qref = useRef(QC);
   const rref = useRef(1);
@@ -653,7 +678,7 @@ export default function App() {
         const mSnap = await getDoc(mRef);
         if (!mSnap.exists()) {
           // Fresh DB: seed the menu only. Inventory/purchases/requests start EMPTY.
-          await setDoc(mRef, { menu: stripMenuImages(SEED_MENU), menuVersion: MENU_VERSION, inventory: [], purchases: [], requests: [], branchOpen: { g91: true, i8: true } });
+          await setDoc(mRef, { menu: stripMenuImages(SEED_MENU), menuVersion: MENU_VERSION, inventory: [], purchases: [], requests: [], branchOpen: { g91: true, i8: true }, hours: { g91: { open: 12, close: 24 }, i8: { open: 12, close: 24 } }, branchHidden: { g91: false, i8: false } });
         } else {
           /* The meta doc already exists (e.g. from an earlier version / a test
              order). If it carries an older menu than the code, upgrade it: push
@@ -743,6 +768,8 @@ export default function App() {
           if (d.requests) setRequests(d.requests);
         }
         if (d.branchOpen) setBranchOpen(d.branchOpen);
+        if (d.branchHidden) setBranchHidden(d.branchHidden);
+        if (d.hours) setHours(d.hours);
         if (typeof d.wentLive === "boolean") setWentLive(d.wentLive);
       }
       metaLoadedRef.current = true;   // server data is in — writes are now safe
@@ -768,8 +795,8 @@ export default function App() {
        menu item and stock change made earlier. That was the "edit shows, then
        reverts on refresh" bug: each load was silently re-seeding the database. */
     if (!metaLoadedRef.current) return;
-    const current = { menu, inventory, purchases, requests, branchOpen };
-    /* Compare only against the same five fields we actually write. The stored
+    const current = { menu, inventory, purchases, requests, branchOpen, hours, branchHidden };
+    /* Compare only against the same fields we actually write. The stored
        remote snapshot (remoteMetaRef) also holds wentLive/menuVersion, so we
        must NOT compare the whole object — otherwise this effect thinks there's
        always a difference and re-writes on every render. That spurious re-write,
@@ -778,13 +805,13 @@ export default function App() {
     const remote = remoteMetaRef.current || {};
     const remoteSubset = {
       menu: remote.menu, inventory: remote.inventory, purchases: remote.purchases,
-      requests: remote.requests, branchOpen: remote.branchOpen,
+      requests: remote.requests, branchOpen: remote.branchOpen, hours: remote.hours, branchHidden: remote.branchHidden,
     };
     if (JSON.stringify(metaForWrite(current)) === JSON.stringify({ ...metaForWrite(remoteSubset) })) return;
     // Keep the stored snapshot in sync (preserve wentLive so we never lose it).
     remoteMetaRef.current = { ...remote, ...current };
     setDoc(doc(db, "hunza", "meta"), sanitize(metaForWrite(current)), { merge: true }).catch((e) => console.error("Firestore meta write failed", e));
-  }, [menu, inventory, purchases, requests, branchOpen]);
+  }, [menu, inventory, purchases, requests, branchOpen, hours, branchHidden]);
 
   /* On load, work out where the visitor should land:
      - `?b=<branch>&t=<table>` (or `&m=car`) → a scanned QR: open the order page
@@ -818,6 +845,9 @@ export default function App() {
   const flash = (id) => { pulse.current[id] = now(); };
 
   const activeCount = (w) => orders.filter((o) => o.waiter === w && ACTIVE(o.status)).length;
+  /* How many orders this staff member has completed today (Pakistan day). Used
+     in Team Load so the manager can see who has served how many. */
+  const doneCountToday = (w) => orders.filter((o) => o.waiter === w && o.status === "completed" && isToday(o.createdAt)).length;
   // Auto-assignment helpers: find the on-duty team member with the fewest
   // active orders. Staff marked "On leave" (active: false) are skipped.
   const branchWaiters = (b) => users.filter((u) => u.role === "waiter" && u.active && u.branch === b).map((u) => u.name);
@@ -857,7 +887,12 @@ export default function App() {
     const items = o.items.map((i) => ({ ...i }));
     newItems.forEach((ni) => {
       const ex = items.find((i) => i.name === ni.name && i.price === ni.price);
-      if (ex) ex.qty += ni.qty; else items.push({ name: ni.name, qty: ni.qty, price: ni.price });
+      /* Track how many of each item still need to go to the kitchen. When staff
+         add items to an already-printed order, only the NEW quantity should
+         appear on the next kitchen ticket — not the whole order again. We bump
+         `unprinted` so the reprint can show just the additions. */
+      if (ex) { ex.qty += ni.qty; ex.unprinted = (ex.unprinted || 0) + ni.qty; }
+      else items.push({ name: ni.name, qty: ni.qty, price: ni.price, unprinted: ni.qty });
     });
     const sub = items.reduce((a, b) => a + b.price * b.qty, 0);
     const tax = taxOf(o.branch, o.payMethod || "cod", sub + (o.fee || 0));
@@ -880,6 +915,34 @@ export default function App() {
     toast(`Added to order #${o.q}`, "#29D3A6");
     if (FIREBASE_READY) updateOrderDoc(id, patch);
     else setOrders((prev) => prev.map((x) => x.id === id ? { ...x, ...patch } : x));
+  };
+
+  /* Once the "added items" kitchen ticket has been printed, clear the per-item
+     `unprinted` counters so those items aren't sent to the kitchen again. */
+  const clearUnprinted = (id) => {
+    const o = orders.find((x) => x.id === id);
+    if (!o) return;
+    const items = o.items.map((i) => { const c = { ...i }; delete c.unprinted; return c; });
+    if (FIREBASE_READY) updateOrderDoc(id, { items });
+    else setOrders((prev) => prev.map((x) => x.id === id ? { ...x, items } : x));
+  };
+
+  /* Admin/manager edit of an existing order: change item quantities (or remove
+     an item), and update the table / customer name. Recomputes the tax so the
+     bill stays correct. Items reduced to zero are dropped. */
+  const editOrder = (id, next) => {
+    const o = orders.find((x) => x.id === id);
+    if (!o) return;
+    const items = (next.items || o.items).filter((i) => i.qty > 0).map((i) => ({ name: i.name, qty: i.qty, price: i.price, ...(i.unprinted ? { unprinted: i.unprinted } : {}) }));
+    const sub = items.reduce((a, b) => a + b.price * b.qty, 0);
+    const tax = taxOf(o.branch, o.payMethod || "cod", sub + (o.fee || 0));
+    const patch = { items, tax };
+    if (next.table !== undefined) patch.table = next.table;
+    if (next.customer !== undefined) patch.customer = next.customer;
+    if (next.notes !== undefined) patch.notes = next.notes;
+    if (FIREBASE_READY) updateOrderDoc(id, patch);
+    else setOrders((prev) => prev.map((x) => x.id === id ? { ...x, ...patch } : x));
+    toast(`Order #${o.q} updated`, "#5A9CFF");
   };
 
   /* Notifications are addressed to a target: one or more roles, optionally a
@@ -942,6 +1005,14 @@ export default function App() {
      the built-in demo staff (real staff added by the owner keep their random
      IDs and survive). The MENU is kept as-is. Returns a short result string. */
   const goLiveReset = async () => {
+    /* DISABLED for production. The shop is live with real client orders, so the
+       "clear all data" flow is turned off entirely — its UI has been removed and
+       this guard makes the function a no-op even if something still calls it, so
+       real orders/inventory can never be wiped by accident. To re-enable a reset
+       in the future, remove this guard and restore the GoLivePanel render. */
+    toast("Data reset is disabled to protect live orders.", "#FFB22C");
+    return "Reset disabled (live mode).";
+    // eslint-disable-next-line no-unreachable
     if (!FIREBASE_READY) { toast("Not connected to database", "#FF5470"); return; }
     try {
       await authReady;
@@ -1082,11 +1153,19 @@ export default function App() {
         q = await runTransaction(db, async (tx) => {
           const counterRef = doc(db, "hunza", "counters");
           const snap = await tx.get(counterRef);
-          const next = (snap.exists() ? (snap.data().orderSeq || 0) : qref.current) + 1;
+          /* The next order number must never repeat or go backwards. We take the
+             MAX of the stored counter and the highest order number we've actually
+             seen (qref, which tracks live orders), then add one. This way even if
+             the counter doc was ever reset or lost, we still move strictly forward
+             past any existing order number. */
+          const stored = snap.exists() ? (snap.data().orderSeq || 0) : 0;
+          const base = Math.max(stored, qref.current || 0);
+          const next = base + 1;
           tx.set(counterRef, { orderSeq: next }, { merge: true });
           return next;
         });
-      } catch (e) { console.error("Order counter transaction failed, falling back to local count", e); q = ++qref.current; }
+        qref.current = Math.max(qref.current || 0, q);
+      } catch (e) { console.error("Order counter transaction failed, falling back to local count", e); q = (qref.current || 0) + 1; qref.current = q; }
     } else {
       q = ++qref.current;
     }
@@ -1109,8 +1188,13 @@ export default function App() {
       o.tax = taxOf(o.branch, method, o.items.reduce((a, b) => a + b.price * b.qty, 0) + o.fee);
     }
     if (FIREBASE_READY) {
-      try { await setDoc(doc(db, "orders", o.id), sanitize(o)); }
-      catch (e) { console.error("Firestore order write failed", e); setOrders((prev) => [...prev, o]); /* still show it locally even if the write failed */ }
+      /* Show the order instantly (optimistic) and let the write land in the
+         background. Awaiting setDoc here made the customer stare at a "Placing…"
+         button for a full network round-trip; the real-time listener will
+         reconcile this same document a moment later. If the write fails the
+         order still shows locally and we log the error. */
+      setOrders((prev) => prev.some((x) => x.id === o.id) ? prev : [...prev, o]);
+      setDoc(doc(db, "orders", o.id), sanitize(o)).catch((e) => console.error("Firestore order write failed", e));
     } else {
       setOrders((prev) => [...prev, o]);
     }
@@ -1132,8 +1216,17 @@ export default function App() {
     // Cashier at the branch should know a new order needs payment handling.
     pushNotif({ roles: ["cashier"], branch: partial.branch },
       `💳 New order #${q} — ${kindLabel} (${where})${proofNote}`, "#5A9CFF");
-    if (waiter) pushNotif({ roles: [isDel ? "rider" : "waiter"], name: waiter, branch: partial.branch },
-      `🔔 New order #${q} assigned to you — ${kindLabel} (${where})`, isDel ? "#9B8CFF" : "#29D3A6");
+    if (waiter && waiter !== "Unassigned") {
+      pushNotif({ roles: [isDel ? "rider" : "waiter"], name: waiter, branch: partial.branch },
+        `🔔 New order #${q} assigned to you — ${kindLabel} (${where})`, isDel ? "#9B8CFF" : "#29D3A6");
+    } else {
+      /* No rider/waiter was free to auto-assign. Notify EVERY rider/waiter at the
+         branch (no `name` filter) so someone can pick it up — otherwise the
+         notification was addressed to the fake name "Unassigned", which matches
+         nobody, so it silently reached no one. */
+      pushNotif({ roles: [isDel ? "rider" : "waiter"], branch: partial.branch },
+        `🔔 New ${kindLabel} order #${q} (${where}) — needs someone to take it`, isDel ? "#9B8CFF" : "#29D3A6");
+    }
     return o;
   };
 
@@ -1214,9 +1307,9 @@ export default function App() {
     return [...p, { id: branch + "-x" + now() + Math.random().toString(36).slice(2, 6), branch, name: name.trim(), unit: unit || "units", stock: qty, addedBy: session ? session.name : "System", addedAt: now() }];
   });
   // Adds stock AND records what was paid, so the dashboard can show cost.
-  const buyStock = (branch, name, unit, qty, cost, by) => {
+  const buyStock = (branch, name, unit, qty, cost, by, date) => {
     restock(branch, name, unit, qty);
-    setPurchases((p) => [{ id: "pu" + now() + Math.random().toString(36).slice(2, 6), branch, item: name.trim(), unit: unit || "units", qty, cost: cost || 0, by: by || (session ? session.name : "Staff"), date: now() }, ...p]);
+    setPurchases((p) => [{ id: "pu" + now() + Math.random().toString(36).slice(2, 6), branch, item: name.trim(), unit: unit || "units", qty, cost: cost || 0, by: by || (session ? session.name : "Staff"), date: date || now() }, ...p]);
     toast(`Stock in: +${qty} ${unit || "units"} ${name.trim()}${cost ? " · " + rs(cost) : ""} (${branchName(branch)})`, "#29D3A6");
   };
   const addRequest = (req) => { const id = "r" + (++rref.current); setRequests((p) => [{ id, status: "pending", createdAt: now(), ...req }, ...p]); toast(`Stock request → admin: ${req.qty} ${req.unit} ${req.item}`, "#FFB22C"); };
@@ -1233,20 +1326,14 @@ export default function App() {
   const updateMenuItem = (id, patch) => { setMenu((p) => p.map((m) => m.id === id ? { ...m, ...patch, ...stamp() } : m)); toast(`Menu item updated · ${patch.name || ""}`, "#5A9CFF"); };
   // Opening/closing a branch instantly controls whether customers can order.
   const toggleBranch = (id) => { setBranchOpen((p) => ({ ...p, [id]: !p[id] })); toast(`${branchName(id)} is now ${branchOpen[id] ? "CLOSED" : "OPEN"}`, branchOpen[id] ? "#FF5470" : "#29D3A6"); };
-
-  useEffect(() => {
-    if (!auto) return;
-    const t = setInterval(() => setOrders((prev) => {
-      const a = prev.filter((o) => ACTIVE(o.status) && STAGES.indexOf(o.status) < READY_I);
-      if (!a.length) return prev;
-      a.sort((x, y) => STAGES.indexOf(y.status) - STAGES.indexOf(x.status));
-      const tgt = a[0]; const ns = STAGES[STAGES.indexOf(tgt.status) + 1];
-      flash(tgt.id);
-      if (ns === "ready") setTimeout(() => toast(`#${tgt.q} ready · ${tgt.waiter}`, STAGE.ready.color), 0);
-      return prev.map((o) => o.id === tgt.id ? { ...o, status: ns } : o);
-    }), 3200);
-    return () => clearInterval(t);
-  }, [auto]);
+  /* Hide a branch from customers entirely — it won't appear on the home page or
+     the order page at all, even if it's technically "open". Separate from the
+     open/closed toggle: closed = shows as "Closed", hidden = not shown at all. */
+  const toggleBranchHidden = (id) => { setBranchHidden((p) => ({ ...p, [id]: !p[id] })); toast(`${branchName(id)} is now ${branchHidden[id] ? "VISIBLE" : "HIDDEN"} to customers`, branchHidden[id] ? "#29D3A6" : "#FF5470"); };
+  const branchIsHidden = (id) => branchHidden?.[id] === true;
+  /* A branch is open for orders only if: not hidden, not manually closed, AND
+     within opening hours. */
+  const branchIsOpen = (id) => !branchIsHidden(id) && branchOpen?.[id] !== false && withinHours(hours?.[id]);
 
   const queue = useMemo(() => {
     const a = orders.filter((o) => ACTIVE(o.status));
@@ -1254,11 +1341,11 @@ export default function App() {
     const m = {}; a.forEach((o, i) => (m[o.id] = i + 1)); return m;
   }, [orders]);
 
-  const ctx = { orders, queue, users, inventory, requests, menu, branchWaiters, lightestWaiter, branchRiders, lightestRider, activeCount, myName: session ? session.name : "Staff",
-    setStatus, markServed, markPreparing, markReady, riderStep, notifs, cancel, togglePriority, setDeliveryFee, attachPayment, setPaid, setUnpaid, addOrder, addItemsToOrder, addUser, toggleUser, deleteUser,
+  const ctx = { orders, queue, users, inventory, requests, menu, branchWaiters, lightestWaiter, branchRiders, lightestRider, activeCount, doneCountToday, myName: session ? session.name : "Staff",
+    setStatus, markServed, markPreparing, markReady, riderStep, notifs, cancel, togglePriority, setDeliveryFee, attachPayment, setPaid, setUnpaid, addOrder, addItemsToOrder, clearUnprinted, editOrder, addUser, toggleUser, deleteUser,
     setSalary, addAdvance, paySalary, unpaySalary, addStock, restock, buyStock, purchases, addRequest, fulfillRequest, rejectRequest,
-    addMenuItem, toggleMenuItem, toggleMenuBranch, deleteMenuItem, updateMenuItem, updateUser, updateInventory, deleteInventory, branchOpen, toggleBranch,
-    pulse: pulse.current, auto, setAuto, toast, goLiveReset, wentLive };
+    addMenuItem, toggleMenuItem, toggleMenuBranch, deleteMenuItem, updateMenuItem, updateUser, updateInventory, deleteInventory, branchOpen, toggleBranch, hours, setHours, branchIsOpen, branchHidden, toggleBranchHidden, branchIsHidden,
+    pulse: pulse.current, toast, goLiveReset, wentLive };
 
   /* Keep the address bar in step with the screen, so a staff member who opened
      /admin still sees /admin after a refresh, and customers stay on "/". */
@@ -1274,6 +1361,32 @@ export default function App() {
   const staffRoles = ["admin", "manager", "waiter", "rider", "cashier"];
   const staffIn = session && staffRoles.includes(session.role);
   const logout = () => { setSession(null); setPage("home"); };
+
+  /* Real-time notification surfacing. The bell already collects notifications,
+     but staff also wanted a visible pop the moment a new one lands (e.g. a new
+     order). This watches the shared notifs list and, whenever a notification
+     newer than when this session started arrives AND is addressed to the
+     current user's role/name/branch, shows a toast and chimes — without needing
+     a page refresh. We seed `seenNotifRef` with the newest existing id on first
+     run so old notifications never toast on login. */
+  const seenNotifRef = useRef(null);
+  const notifStartRef = useRef(now());
+  useEffect(() => {
+    if (!staffIn) return;
+    const mine = (notifs || []).filter((n) => n && n.roles && n.roles.includes(session.role)
+      && (n.name ? n.name === session.name : true)
+      && (n.branch ? (n.branch === "all" || session.branch === "all" || n.branch === session.branch) : true))
+      .sort((a, b) => (b.time || 0) - (a.time || 0));
+    const newest = mine[0];
+    if (!newest) return;
+    if (seenNotifRef.current === null) { seenNotifRef.current = newest.id; return; } // seed silently on first load
+    if (newest.id === seenNotifRef.current) return;                                   // already handled
+    seenNotifRef.current = newest.id;
+    if ((newest.time || 0) > notifStartRef.current) {
+      toast((newest.msg || "New notification").replace(/^🔔\s*/, ""), newest.color || "#FF6B2C");
+      try { playChime(); } catch (_) {}
+    }
+  }, [notifs, staffIn]);
 
   /* Auto sign-out after 20 minutes of no activity. Staff often share a counter
      tablet, so an unattended session is a real risk. */
@@ -1324,7 +1437,7 @@ export default function App() {
           ? <OrderFlow ctx={ctx} dark={dark} setDark={setDark} onHome={() => setPage("home")} onStaff={() => setPage("staff")} />
           : page === "staff"
             ? <Login onLogin={setSession} dark={dark} setDark={setDark} users={users} onHome={() => setPage("home")} onOrder={() => setPage("order")} />
-            : <HomePage menu={menu} dark={dark} setDark={setDark} branchOpen={branchOpen} onOrder={() => setPage("order")} onStaff={() => setPage("staff")} />}
+            : <HomePage menu={menu} dark={dark} setDark={setDark} branchOpen={branchOpen} hours={hours} branchIsOpen={branchIsOpen} branchIsHidden={branchIsHidden} onOrder={() => setPage("order")} onStaff={() => setPage("staff")} />}
         <Toasts toasts={toasts} />
       </div>
     );
@@ -1376,7 +1489,7 @@ export default function App() {
    Everything a customer sees. There is deliberately NO visible link to
    the staff login here — staff reach it via `?staff=1` / `#staff`, or by
    tapping the logo 5 times (a quiet shortcut for the team).          */
-function HomePage({ menu, dark, setDark, branchOpen, onOrder, onStaff }) {
+function HomePage({ menu, dark, setDark, branchOpen, hours, branchIsOpen, branchIsHidden, onOrder, onStaff }) {
   // Hidden staff shortcut: 5 quick taps on the logo opens the staff login.
   const taps = useRef({ n: 0, t: 0 });
   const secretTap = () => {
@@ -1439,12 +1552,12 @@ function HomePage({ menu, dark, setDark, branchOpen, onOrder, onStaff }) {
 
       <section className="hz-hsec">
         <div className="hz-hsec-h"><div><span className="hz-eyebrow">Find us</span><h2>Our branches</h2></div></div>
-        <div className="hz-hbranches">{BRANCHES.map((b) => { const open = branchOpen?.[b.id] !== false; return (
+        <div className="hz-hbranches">{BRANCHES.filter((b) => !(branchIsHidden && branchIsHidden(b.id))).map((b) => { const open = branchIsOpen ? branchIsOpen(b.id) : (branchOpen?.[b.id] !== false); const h = hours?.[b.id] || { open: 12, close: 24 }; return (
           <div className={"hz-hbranch" + (open ? "" : " closed")} key={b.id}>
             <div className="hz-hbranch-top"><span className="hz-branch-ic"><Building2 size={20} /></span><span className={open ? "hz-openpill" : "hz-closedpill"}>{open ? "Open now" : "Closed"}</span></div>
             <b>De-Hunza Sizzle · {b.name}</b>
             <a className="hz-hbranch-addr hz-maplink" href={b.map} target="_blank" rel="noreferrer"><MapPin size={12} />{b.addr}<span className="hz-mapgo">View on map<ArrowRight size={11} /></span></a>
-            <span className="hz-hbranch-addr"><Clock size={12} />11:00 AM – 2:00 AM daily</span>
+            <span className="hz-hbranch-addr"><Clock size={12} />{fmtHour(h.open)} – {fmtHour(h.close)} daily</span>
             <button className="hz-cta sm" disabled={!open} onClick={onOrder}>{open ? `Order from ${b.name}` : "Currently closed"}{open && <ArrowRight size={14} />}</button>
           </div>
         ); })}</div>
@@ -1577,7 +1690,7 @@ function Toasts({ toasts }) {
 }
 const ago = (ms) => { const s = Math.floor((now() - ms) / 1000); if (s < 60) return "just now"; const m = Math.floor(s / 60); if (m < 60) return m + "m ago"; const h = Math.floor(m / 60); return h + "h ago"; };
 /* Short absolute date+time for inventory audit lines, e.g. "12 Jan, 3:40 PM". */
-const dateShort = (ts) => { if (!ts) return ""; const d = new Date(ts); return d.toLocaleDateString("en-GB", { day: "2-digit", month: "short" }) + ", " + d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }); };
+const dateShort = (ts) => { if (!ts) return ""; const d = new Date(ts); return d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", timeZone: "Asia/Karachi" }) + ", " + d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", timeZone: "Asia/Karachi" }); };
 /* Bell in the staff header. Shows only the notifications addressed to this
    person: matching role, and (when set) matching name and branch. */
 function NotifBell({ notifs, session }) {
@@ -1616,11 +1729,11 @@ function NotifBell({ notifs, session }) {
   }, [mine.length ? mine[0].id : null]);
   return (
     <div className="hz-bellwrap">
-      <button className={"hz-icbtn" + (unread ? " hasnew" : "")} onClick={() => { unlockAudio(); const willOpen = !open; setOpen(willOpen); if (willOpen) markSeen(); }} aria-label="Notifications">
+      <button type="button" className={"hz-icbtn hz-bellbtn" + (unread ? " hasnew" : "")} onClick={(e) => { e.stopPropagation(); unlockAudio(); const willOpen = !open; setOpen(willOpen); if (willOpen) markSeen(); }} aria-label="Notifications">
         <Bell size={16} />{unread > 0 && <span className="hz-belldot">{unread > 9 ? "9+" : unread}</span>}
       </button>
       {open && (
-        <div className="hz-bellpanel">
+        <div className="hz-bellpanel" style={{ position: "fixed", top: "56px", right: "14px", zIndex: 9999, width: "min(320px, calc(100vw - 28px))", maxHeight: "70vh", overflowY: "auto" }}>
           <div className="hz-bellpanel-h"><b>Notifications</b><button onClick={() => setOpen(false)}><X size={14} /></button></div>
           {mine.length === 0 && <div className="hz-bellempty">No notifications yet.</div>}
           {mine.slice(0, 25).map((n) => (
@@ -1857,7 +1970,11 @@ function TakeOrder({ ctx, me, branch, onDone }) {
   const [table, setTable] = useState(""); const [vehicle, setVehicle] = useState(""); const [spot, setSpot] = useState("");
   const [phone, setPhone] = useState("");
   const [name, setName] = useState(""); const [notes, setNotes] = useState(""); const [cart, setCart] = useState({});
+  const [cat, setCat] = useState("All");   // category tab
+  const [q, setQ] = useState("");          // search
   const menu = menuForBranch(ctx.menu, branch);
+  const cats = ["All", ...new Set(menu.map((m) => m.cat))];
+  const shown = menu.filter((m) => (cat === "All" || m.cat === cat) && m.name.toLowerCase().includes(q.toLowerCase()));
   const add = (it) => setCart((c) => ({ ...c, [it.name]: { ...it, qty: (c[it.name]?.qty || 0) + 1 } }));
   const sub = (n) => setCart((c) => { const q = (c[n]?.qty || 0) - 1; const x = { ...c }; if (q <= 0) delete x[n]; else x[n] = { ...x[n], qty: q }; return x; });
   const items = Object.values(cart);
@@ -1876,7 +1993,12 @@ function TakeOrder({ ctx, me, branch, onDone }) {
             <label>Phone (optional)<input value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="0300-1234567" /></label>
           </div>
         : <label>Customer (optional)<input value={name} onChange={(e) => setName(e.target.value)} placeholder="Ahmed" /></label>}
-      <div className="hz-pickgrid">{menu.map((it) => (
+      {/* Search + category tabs — same as the admin/customer flow */}
+      <div className="hz-ai-search"><Search size={14} /><input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search items…" />{q && <button onClick={() => setQ("")}><X size={13} /></button>}</div>
+      <div className="hz-ai-cats">{cats.map((c) => <button key={c} className={cat === c ? "on" : ""} onClick={() => setCat(c)}>{c}</button>)}</div>
+      <div className="hz-pickgrid">
+        {shown.length === 0 && <div className="hz-ai-empty" style={{ gridColumn: "1/-1" }}>No items found.</div>}
+        {shown.map((it) => (
         <button key={it.id} className={"hz-pick" + (cart[it.name] ? " on" : "")} onClick={() => add(it)}><span>{it.em}</span>{it.name}{cart[it.name] && <em>{cart[it.name].qty}</em>}</button>
       ))}</div>
       {items.length > 0 && <div className="hz-minicart">{items.map((i) => (
@@ -1931,6 +2053,41 @@ function Cashier({ ctx, branch }) {
 }
 
 /* --------------------- shared menu + tracking -------------------- */
+/* Lets a customer add more items to an order they've already placed — using the
+   SAME big, photo-rich menu grid as the first order (not the compact staff list).
+   The new items go onto the same order number via addItemsToOrder. */
+function CustomerAddMore({ o, ctx }) {
+  const [open, setOpen] = useState(false);
+  const [cat, setCat] = useState("All");
+  const [q, setQ] = useState("");
+  const [cart, setCart] = useState({});   // { name: {item, qty} }
+  const menu = menuForBranch(ctx.menu, o.branch);
+  const cats = ["All", ...new Set(menu.map((m) => m.cat))];
+  const shown = menu.filter((m) => (cat === "All" || m.cat === cat) && m.name.toLowerCase().includes(q.toLowerCase()));
+  const add = (it) => setCart((c) => ({ ...c, [it.name]: { item: it, qty: (c[it.name]?.qty || 0) + 1 } }));
+  const sub = (name) => setCart((c) => { const q2 = (c[name]?.qty || 0) - 1; const n = { ...c }; if (q2 > 0) n[name] = { ...n[name], qty: q2 }; else delete n[name]; return n; });
+  const chosen = Object.values(cart);
+  const count = chosen.reduce((a, x) => a + x.qty, 0);
+  const sum = chosen.reduce((a, x) => a + x.item.price * x.qty, 0);
+  const confirm = () => {
+    if (!chosen.length) return;
+    ctx.addItemsToOrder(o.id, chosen.map((x) => ({ name: x.item.name, qty: x.qty, price: x.item.price })));
+    setCart({}); setOpen(false); ctx.toast("Items added to your order", "#29D3A6");
+  };
+  if (!open) return (
+    <button className="hz-addmore-btn" onClick={() => setOpen(true)}><Plus size={16} />Add more items to this order</button>
+  );
+  return (
+    <div className="hz-addmore">
+      <div className="hz-addmore-h"><span><Plus size={15} />Add to order #{o.q}</span><button onClick={() => { setOpen(false); setCart({}); }}><X size={16} /></button></div>
+      <MenuBrowser cats={cats} cat={cat} setCat={setCat} q={q} setQ={setQ} shown={shown} cart={cart} add={add} sub={sub} />
+      {count > 0 && (
+        <button className="hz-floatcart" onClick={confirm}><span className="hz-cartcount"><ShoppingCart size={15} /><b>{count}</b></span>Add to order · {rs(sum)}<ArrowRight size={16} /></button>
+      )}
+    </div>
+  );
+}
+
 function MenuBrowser({ cats, cat, setCat, q, setQ, shown, cart, add, sub }) {
   return (
     <>
@@ -2117,6 +2274,7 @@ function Track({ o, ctx, onNew }) {
           <div className={"hz-pay bare " + o.payment}>{o.payment === "paid" ? "Paid" : o.payment === "pending" ? "Payment pending verification" : o.payment === "awaiting" ? "Awaiting payment" : "Pay on " + (o.type === "delivery" ? "delivery" : "collection")}</div>
         </div>
       </div>
+      {ACTIVE(o.status) && <CustomerAddMore o={o} ctx={ctx} />}
       <button className="hz-back wide center" onClick={onNew}>+ Place another order</button>
     </div>
   );
@@ -2159,7 +2317,7 @@ function OrderFlow({ ctx, dark, setDark, onHome, onStaff, entry }) {
   const add = (it) => setCart((c) => ({ ...c, [it.name]: { ...it, qty: (c[it.name]?.qty || 0) + 1 } }));
   const sub = (n) => setCart((c) => { const x = (c[n]?.qty || 0) - 1; const m = { ...c }; if (x <= 0) delete m[n]; else m[n] = { ...m[n], qty: x }; return m; });
   const items = Object.values(cart); const sum = items.reduce((a, b) => a + b.price * b.qty, 0);
-  const closed = ctx.branchOpen[branch] === false;
+  const closed = !ctx.branchIsOpen(branch);
   const avail = menuForBranch(ctx.menu, branch);
   const cats = ["All", ...new Set(avail.map((m) => m.cat))];
   const shown = avail.filter((m) => (cat === "All" || m.cat === cat) && m.name.toLowerCase().includes(q.toLowerCase()));
@@ -2186,7 +2344,7 @@ function OrderFlow({ ctx, dark, setDark, onHome, onStaff, entry }) {
     return <div className="hz-online">{bar}<div className="hz-owrap"><Track o={o} ctx={ctx} onNew={() => { setCart({}); setPlaced(null); setStep("menu"); }} /></div></div>;
   }
   if (step === "checkout") {
-    return <div className="hz-online">{bar}<div className="hz-owrap"><OrderCheckout ctx={ctx} mode={mode} branch={branch} table={dine ? entry.table : ""} spotPrefill={qrEntry && entryKind === "car" ? entry.spot : ""} items={items} sum={sum} onBack={() => setStep("menu")} onPlaced={(o) => { rememberMyOrder(o.id, o.status); setPlaced(o); setStep("track"); }} /></div></div>;
+    return <div className="hz-online">{bar}<div className="hz-owrap"><OrderCheckout ctx={ctx} mode={mode} branch={branch} table={dine ? entry.table : ""} spotPrefill={qrEntry && entryKind === "car" ? entry.spot : ""} items={items} sum={sum} add={add} sub={sub} onBack={() => setStep("menu")} onPlaced={(o) => { rememberMyOrder(o.id, o.status); setPlaced(o); setStep("track"); }} /></div></div>;
   }
 
   return (
@@ -2214,7 +2372,7 @@ function OrderFlow({ ctx, dark, setDark, onHome, onStaff, entry }) {
         {!qrEntry && setupOpen && (
           <div className="hz-setup">
             <div className="hz-setup-row"><span className="hz-setup-l">Branch</span>
-              <div className="hz-segt sm" style={{ margin: 0, flex: 1 }}>{BRANCHES.map((b) => { const op = ctx.branchOpen[b.id] !== false; return <button key={b.id} className={branch === b.id ? "on" : ""} disabled={!op} onClick={() => setBranch(b.id)}>{b.name}{!op ? " (closed)" : ""}</button>; })}</div>
+              <div className="hz-segt sm" style={{ margin: 0, flex: 1 }}>{BRANCHES.filter((b) => !ctx.branchIsHidden(b.id)).map((b) => { const op = ctx.branchIsOpen(b.id); return <button key={b.id} className={branch === b.id ? "on" : ""} disabled={!op} onClick={() => setBranch(b.id)}>{b.name}{!op ? " (closed)" : ""}</button>; })}</div>
             </div>
             {mode === "car" && <div className="hz-branchnote"><Car size={12} />Curbside<InfoTip label="About curbside orders">We'll ask for your vehicle number and parking spot at checkout, so the team can bring your order straight to your car.</InfoTip></div>}
           </div>
@@ -2223,17 +2381,25 @@ function OrderFlow({ ctx, dark, setDark, onHome, onStaff, entry }) {
           ? <div className="hz-closedbox"><Store size={30} /><h3>{branchName(branch)} is currently closed</h3><p>This branch is not accepting orders right now. {dine ? "Please try again later." : "Please pick the other branch or try again later."}</p>{!dine && <button className="hz-ghost" onClick={() => setSetupOpen(true)}>Change branch</button>}</div>
           : <MenuBrowser cats={cats} cat={cat} setCat={setCat} q={q} setQ={setQ} shown={shown} cart={cart} add={add} sub={sub} />}
       </div>
-      {!closed && items.length > 0 && <button className="hz-floatcart wide" onClick={() => setStep("checkout")}><span className="hz-cartcount"><ShoppingCart size={15} /><b>{items.reduce((a, b) => a + b.qty, 0)}</b></span>Checkout · {rs(sum)}<ArrowRight size={16} /></button>}
+      {/* This floating button sits OUTSIDE .hz-owrap on purpose: a fixed element
+          must not have any transformed/animated ancestor, or it anchors to that
+          ancestor instead of the screen. Keeping it a direct child of .hz-online
+          guarantees it pins to the bottom of the viewport on every device. */}
+      {!closed && items.length > 0 && <button className="hz-floatcart" onClick={() => setStep("checkout")}><span className="hz-cartcount"><ShoppingCart size={15} /><b>{items.reduce((a, b) => a + b.qty, 0)}</b></span>Checkout · {rs(sum)}<ArrowRight size={16} /></button>}
     </div>
   );
 }
 /* Checkout. Collects the details each order type needs, applies the delivery
    fee and (I-8 only) sales tax, then creates the order.
    NOTE: in production these totals must be recalculated on the server. */
-function OrderCheckout({ ctx, mode, branch, table, spotPrefill, items, sum, onBack, onPlaced }) {
+function OrderCheckout({ ctx, mode, branch, table, spotPrefill, items, sum, add, sub, onBack, onPlaced }) {
   const dine = mode === "dine";
   const delivery = mode === "online";
   const pickup = mode === "pickup";
+  /* If the customer reduces every item to zero here, there's nothing left to
+     check out — send them straight back to the menu instead of leaving them on
+     an empty checkout page (which used to let a 0-item order be placed). */
+  useEffect(() => { if (items.length === 0) onBack(); }, [items.length]);
   const [name, setName] = useState(""); const [phone, setPhone] = useState(""); const [address, setAddress] = useState("");
   const [vehicle, setVehicle] = useState(""); const [spot, setSpot] = useState(spotPrefill || ""); const [notes, setNotes] = useState("");
   const [pay, setPay] = useState("cod"); const [err, setErr] = useState(""); const [placing, setPlacing] = useState(false);
@@ -2314,9 +2480,21 @@ function OrderCheckout({ ctx, mode, branch, table, spotPrefill, items, sum, onBa
     <div className="hz-wrap narrow">
       <Head title="Checkout" sub={`${title} · ${branchName(branch)}`} right={<InfoTip label="How your order is handled">Your order goes to the team member with the lightest workload at that branch — a rider for deliveries, otherwise a waiter.</InfoTip>} />
       <div className="hz-cosum">
-        {items.map((i) => <div key={i.name}><span>{i.qty}× {i.name}</span><b>{rs(i.price * i.qty)}</b></div>)}
-        <div><span>Subtotal</span><b>{rs(sum)}</b></div>
-        {tax > 0 && <div><span>Sales tax ({Math.round(tRate * 100)}%)</span><b>{rs(tax)}</b></div>}
+        {items.map((i) => (
+          <div className="hz-cosum-item" key={i.name}>
+            <span className="hz-cosum-nm">{i.name}</span>
+            <div className="hz-cosum-qty">
+              <button onClick={() => sub(i.name)} aria-label="Reduce"><Minus size={13} /></button>
+              <b>{i.qty}</b>
+              <button onClick={() => add(i)} aria-label="Add"><Plus size={13} /></button>
+            </div>
+            <b className="hz-cosum-amt">{rs(i.price * i.qty)}</b>
+            <button className="hz-cosum-rm" onClick={() => { let n = i.qty; while (n-- > 0) sub(i.name); }} aria-label="Remove item"><Trash2 size={13} /></button>
+          </div>
+        ))}
+        {items.length === 0 && <div className="hz-cosum-empty">Your cart is empty. <button className="hz-linkbtn" onClick={onBack}>← Back to menu</button></div>}
+        <div className="hz-cosum-line"><span>Subtotal</span><b>{rs(sum)}</b></div>
+        {tax > 0 && <div className="hz-cosum-line"><span>Sales tax ({Math.round(tRate * 100)}%)</span><b>{rs(tax)}</b></div>}
         <div className="hz-cosum-t"><span>Total</span><b>{rs(payable)}</b></div>
       </div>
       {delivery && <div className="hz-branchnote" style={{ marginBottom: 12 }}><Truck size={13} />Delivery charges depend on your location and are not included here. Our team will add them and confirm your final total after you order.</div>}
@@ -2354,7 +2532,7 @@ function OrderCheckout({ ctx, mode, branch, table, spotPrefill, items, sum, onBa
         )}
         {err && <div className="hz-err"><CircleAlert size={13} />{err}</div>}
         <div className="hz-corow"><button className="hz-back wide" onClick={onBack}>← Menu</button>
-          <button className="hz-cta" disabled={placing} onClick={place}>{placing ? "Placing…" : <>Place order · {rs(payable)}</>}{!placing && <ArrowRight size={15} />}</button></div>
+          <button className="hz-cta" disabled={placing || items.length === 0} onClick={place}>{placing ? "Placing…" : <>Place order · {rs(payable)}</>}{!placing && <ArrowRight size={15} />}</button></div>
 
       </div>
     </div>
@@ -2364,13 +2542,13 @@ function OrderCheckout({ ctx, mode, branch, table, spotPrefill, items, sum, onBa
 /* Shared shell for Admin and Manager. Admin sees every branch plus the Menu
    tab; a manager is locked to their own branch. */
 function Manager({ ctx, isAdmin, myBranch, onPreview }) {
-  const [tab, setTab] = useState("dash");
+  const [tab, setTab] = useState(isAdmin ? "dash" : "ops");
   const [branchSel, setBranchSel] = useState("all");
   const [printOrder, setPrintOrder] = useState(null);
   const branch = isAdmin ? branchSel : myBranch;
   const tabs = isAdmin
     ? [["dash", BarChart3, "Dashboard"], ["ops", Store, "Operations"], ["inv", Package, "Inventory"], ["reports", Receipt, "Reports"], ["menu", UtensilsCrossed, "Menu"], ["staff", Users, "Staff"], ["pay", Wallet, "Payroll"], ["qr", QrCode, "QR Codes"]]
-    : [["dash", BarChart3, "Dashboard"], ["ops", Store, "Operations"], ["inv", Package, "Inventory"], ["staff", Users, "Staff"], ["pay", Wallet, "Payroll"], ["qr", QrCode, "QR Codes"]];
+    : [["ops", Store, "Operations"], ["inv", Package, "Inventory"], ["qr", QrCode, "QR Codes"]];
   const staffInScope = ctx.users.filter((u) => branch === "all" ? true : u.branch === branch);
   return (
     <div className="hz-wrap">
@@ -2394,7 +2572,7 @@ function Manager({ ctx, isAdmin, myBranch, onPreview }) {
       {tab === "staff" && <StaffUsers ctx={ctx} isAdmin={isAdmin} myBranch={myBranch} branch={branch} />}
       {tab === "pay" && <Payroll ctx={ctx} isAdmin={isAdmin} myBranch={myBranch} branch={branch} />}
       {tab === "qr" && <QRCodes ctx={ctx} isAdmin={isAdmin} myBranch={myBranch} branch={branch} onPreview={onPreview} />}
-      {printOrder && <PrintModal order={printOrder} onClose={() => setPrintOrder(null)} />}
+      {printOrder && <PrintModal order={printOrder} ctx={ctx} onClose={() => setPrintOrder(null)} />}
     </div>
   );
 }
@@ -2433,25 +2611,30 @@ function Dashboard({ ctx, branch, isAdmin }) {
     <>
       <div className="hz-branchstatus">
         <span className="hz-bs-lbl"><Building2 size={14} />Branch status<InfoTip label="About branch status">Closing a branch immediately stops customers from ordering there — it shows as “Closed” on the home page and cannot be selected at checkout.</InfoTip></span>
-        {branchList.map((b) => { const open = ctx.branchOpen[b];
+        {branchList.map((b) => { const open = ctx.branchOpen[b]; const hidden = ctx.branchIsHidden(b);
           return (
-            <div className={"hz-bs-item" + (open ? " open" : " closed")} key={b}>
-              <span className="hz-bs-dot" /><b>{branchName(b)}</b><span className="hz-bs-state">{open ? "Open" : "Closed"}</span>
-              <button className={"hz-toggle" + (open ? " on" : "")} onClick={() => ctx.toggleBranch(b)}><span className="hz-toggle-knob" /></button>
+            <div className={"hz-bs-item" + (open ? " open" : " closed") + (hidden ? " hidden" : "")} key={b}>
+              <span className="hz-bs-dot" /><b>{branchName(b)}</b><span className="hz-bs-state">{hidden ? "Hidden" : open ? "Open" : "Closed"}</span>
+              <button className={"hz-toggle" + (open ? " on" : "")} title="Open / close for orders" onClick={() => ctx.toggleBranch(b)}><span className="hz-toggle-knob" /></button>
+              <button className={"hz-hidebtn" + (hidden ? " on" : "")} title={hidden ? "Show on website" : "Hide from website"} onClick={() => ctx.toggleBranchHidden(b)}>{hidden ? <EyeOff size={14} /> : <Eye size={14} />}{hidden ? "Hidden" : "Visible"}</button>
             </div>
           );
         })}
 
       </div>
       <div className="hz-dashrow">
-        <DashCard big icon={TrendingUp} label="Today's Sales" val={rs(sales(isToday))} sub={`${cnt(isToday)} orders`} c="#FF6B2C" />
+        {isAdmin && <><DashCard big icon={TrendingUp} label="Today's Sales" val={rs(sales(isToday))} sub={`${cnt(isToday)} orders`} c="#FF6B2C" />
         <DashCard icon={Calendar} label="Yesterday" val={rs(sales(isYesterday))} sub={`${cnt(isYesterday)} orders`} c="#FFB22C" />
         <DashCard icon={BarChart3} label="Last 7 days" val={rs(sales(isLast7))} sub={`${cnt(isLast7)} orders`} c="#29D3A6" />
         <DashCard icon={Calendar} label="This Month" val={rs(monthSales)} sub={`${cnt(isThisMonth)} orders`} c="#5A9CFF" />
-        <DashCard icon={Calendar} label="This Year" val={rs(sales(isThisYear))} sub={`${cnt(isThisYear)} orders`} c="#9B8CFF" />
+        <DashCard icon={Calendar} label="This Year" val={rs(sales(isThisYear))} sub={`${cnt(isThisYear)} orders`} c="#9B8CFF" /></>}
+        {!isAdmin && <>
+        <DashCard big icon={ShoppingBag} label="Today's Orders" val={cnt(isToday)} sub="handled today" c="#FF6B2C" />
+        <DashCard icon={Clock} label="Active Now" val={orders.filter((o) => o.status !== "completed" && o.status !== "cancelled").length} sub="in progress" c="#FFB22C" />
+        <DashCard icon={CheckCircle2} label="Completed Today" val={orders.filter((o) => o.status === "completed" && isToday(o.createdAt)).length} sub="done today" c="#29D3A6" /></>}
       </div>
 
-      <div className="hz-mgrid">
+      {isAdmin && <div className="hz-mgrid">
         <div className="hz-card">
           <div className="hz-card-h"><h3>Last 7 days sales</h3><span className="hz-card-sub">{branch === "all" ? "all branches" : branchName(branch)}</span></div>
           <div className="hz-chart">
@@ -2482,18 +2665,18 @@ function Dashboard({ ctx, branch, isAdmin }) {
             {recentBuys.map((p) => <div className="hz-buyrow" key={p.id}><span className="hz-tq"><Boxes size={11} />{p.qty} {p.unit}</span><span className="hz-buyitem">{p.item}{branch === "all" && <BranchTag b={p.branch} />}</span><span className="hz-buycost">{rs(p.cost)}</span><span className="hz-buydate">{dayNum(p.date)} {monthShort(monthKey(p.date))}</span></div>)}
           </div>
         </div>
-      </div>
+      </div>}
 
       <div className="hz-card" style={{ marginTop: 14 }}>
         <div className="hz-card-h"><h3>Staff activity — today &amp; yesterday</h3><span className="hz-card-sub">riders &amp; waiters</span></div>
-        <div className="hz-staffact-head"><span>Staff</span><span>Today</span><span>Today sales</span><span>Yesterday</span></div>
+        <div className="hz-staffact-head"><span>Staff</span><span>Today</span>{isAdmin && <span>Today sales</span>}<span>Yesterday</span></div>
         {staff.length === 0 && <Empty text="No staff in scope." />}
         {staff.map((u) => { const tH = handled(u.name, isToday), yH = handled(u.name, isYesterday); const tSales = tH.reduce((a, b) => a + grand(b), 0);
           return (
-            <div className="hz-staffact" key={u.id}>
+            <div className={"hz-staffact" + (isAdmin ? "" : " nosales")} key={u.id}>
               <span className="hz-staffact-name"><span className="hz-wp-av sm" style={{ background: `linear-gradient(135deg, ${ROLE_META[u.role].color}, var(--saffron))` }}>{React.createElement(ROLE_META[u.role].icon, { size: 14 })}</span><b>{u.name}</b><span className="hz-roletag" style={{ color: ROLE_META[u.role].color }}>{ROLE_META[u.role].label}</span>{branch === "all" && <BranchTag b={u.branch} />}</span>
               <span className="hz-staffact-n">{tH.length}</span>
-              <span className="hz-staffact-s">{rs(tSales)}</span>
+              {isAdmin && <span className="hz-staffact-s">{rs(tSales)}</span>}
               <span className="hz-staffact-n muted">{yH.length}</span>
             </div>
           );
@@ -2616,22 +2799,31 @@ function DeliveryFeeBar({ o, ctx }) {
 function AddItemsBar({ o, ctx }) {
   const [open, setOpen] = useState(false);
   const [pick, setPick] = useState({});   // { menuItemId: qty }
+  const [cat, setCat] = useState("All");  // active category tab
+  const [q, setQ] = useState("");         // search text
   const menu = menuForBranch(ctx.menu, o.branch);
+  const cats = ["All", ...new Set(menu.map((m) => m.cat))];
+  const shown = menu.filter((m) => (cat === "All" || m.cat === cat) && m.name.toLowerCase().includes(q.toLowerCase()));
   const chosen = menu.filter((m) => pick[m.id] > 0);
   const addQty = (id, d) => setPick((p) => { const n = Math.max(0, (p[id] || 0) + d); const c = { ...p }; if (n) c[id] = n; else delete c[id]; return c; });
   const confirm = () => {
     if (!chosen.length) return;
     ctx.addItemsToOrder(o.id, chosen.map((m) => ({ name: m.name, qty: pick[m.id], price: m.price })));
-    setPick({}); setOpen(false);
+    setPick({}); setOpen(false); setQ(""); setCat("All");
   };
   if (!open) return (
     <div className="hz-additems-open"><button className="hz-additems-btn" onClick={() => setOpen(true)}><Plus size={13} />Add items to this order</button></div>
   );
   return (
     <div className="hz-additems">
-      <div className="hz-additems-h"><span><Plus size={13} />Add to order #{o.q}</span><button onClick={() => { setOpen(false); setPick({}); }}><X size={14} /></button></div>
+      <div className="hz-additems-h"><span><Plus size={13} />Add to order #{o.q}</span><button onClick={() => { setOpen(false); setPick({}); setQ(""); setCat("All"); }}><X size={14} /></button></div>
+      {/* Search box */}
+      <div className="hz-ai-search"><Search size={14} /><input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search items…" />{q && <button onClick={() => setQ("")}><X size={13} /></button>}</div>
+      {/* Category tabs */}
+      <div className="hz-ai-cats">{cats.map((c) => <button key={c} className={cat === c ? "on" : ""} onClick={() => setCat(c)}>{c}</button>)}</div>
       <div className="hz-additems-list">
-        {menu.map((m) => (
+        {shown.length === 0 && <div className="hz-ai-empty">No items found.</div>}
+        {shown.map((m) => (
           <div className="hz-additems-row" key={m.id}>
             <span className="hz-ai-name">{m.name}</span>
             <span className="hz-ai-price">{rs(m.price)}</span>
@@ -2695,8 +2887,172 @@ function GoLivePanel({ ctx }) {
   );
 }
 
+/* Lets an admin or manager take an order at the counter — pick the type
+   (dine-in with a table, takeaway, or curbside/car), add items with a searchable
+   category-filtered menu, then place it. The order flows through the same
+   addOrder path as customer orders, so numbering, tax and notifications all work
+   identically. */
+/* Admin/manager inline editor for an existing order: adjust or remove items,
+   and fix the table number or customer name. Opens from a small "Edit" button
+   on the order card. */
+function EditOrderBar({ o, ctx }) {
+  const [open, setOpen] = useState(false);
+  const [items, setItems] = useState(() => o.items.map((i) => ({ ...i })));
+  const [table, setTable] = useState(o.table || "");
+  const [cust, setCust] = useState(o.customer || "");
+  // Re-sync when the order changes underneath us (e.g. a live update)
+  useEffect(() => { if (!open) { setItems(o.items.map((i) => ({ ...i }))); setTable(o.table || ""); setCust(o.customer || ""); } }, [o.items, o.table, o.customer, open]);
+  const setQty = (idx, d) => setItems((prev) => prev.map((it, k) => k === idx ? { ...it, qty: Math.max(0, it.qty + d) } : it));
+  const removeItem = (idx) => setItems((prev) => prev.filter((_, k) => k !== idx));
+  const save = () => {
+    const kept = items.filter((i) => i.qty > 0);
+    if (!kept.length) { ctx.toast("An order must have at least one item", "#FF5470"); return; }
+    ctx.editOrder(o.id, { items: kept, table: o.type === "dinein" ? table.trim() : o.table, customer: cust.trim() || o.customer });
+    setOpen(false);
+  };
+  if (!open) return (
+    <div className="hz-editorder-open"><button className="hz-editorder-btn" onClick={() => setOpen(true)}><Pencil size={12} />Edit order</button></div>
+  );
+  return (
+    <div className="hz-editorder">
+      <div className="hz-additems-h"><span><Pencil size={13} />Edit order #{o.q}</span><button onClick={() => setOpen(false)}><X size={14} /></button></div>
+      {o.type === "dinein" && <div className="hz-no-field"><label>Table number</label><input value={table} onChange={(e) => setTable(e.target.value)} /></div>}
+      <div className="hz-no-field"><label>Customer name</label><input value={cust} onChange={(e) => setCust(e.target.value)} /></div>
+      <div className="hz-editorder-items">
+        {items.map((it, idx) => (
+          <div className="hz-additems-row" key={idx}>
+            <span className="hz-ai-name">{it.name}</span>
+            <div className="hz-ai-qty">
+              <button onClick={() => setQty(idx, -1)}>−</button>
+              <b>{it.qty}</b>
+              <button onClick={() => setQty(idx, 1)}>+</button>
+            </div>
+            <button className="hz-editorder-rm" onClick={() => removeItem(idx)} aria-label="Remove"><Trash2 size={13} /></button>
+          </div>
+        ))}
+      </div>
+      <button className="hz-additems-confirm" onClick={save}><CheckCircle2 size={14} />Save changes</button>
+    </div>
+  );
+}
+
+function StaffNewOrder({ ctx, branch, isAdmin, myBranch, onClose }) {
+  const scopeBranch = isAdmin ? (branch === "all" ? "g91" : branch) : myBranch;
+  const [br, setBr] = useState(scopeBranch);
+  const [type, setType] = useState("dinein");   // dinein | takeaway | carhop
+  const [table, setTable] = useState("");
+  const [vehicle, setVehicle] = useState("");
+  const [spot, setSpot] = useState("");
+  const [custName, setCustName] = useState("");
+  const [pick, setPick] = useState({});
+  const [cat, setCat] = useState("All");
+  const [q, setQ] = useState("");
+  const [placing, setPlacing] = useState(false);
+
+  const menu = menuForBranch(ctx.menu, br);
+  const cats = ["All", ...new Set(menu.map((m) => m.cat))];
+  const shown = menu.filter((m) => (cat === "All" || m.cat === cat) && m.name.toLowerCase().includes(q.toLowerCase()));
+  const chosen = menu.filter((m) => pick[m.id] > 0);
+  const addQty = (id, d) => setPick((p) => { const n = Math.max(0, (p[id] || 0) + d); const c = { ...p }; if (n) c[id] = n; else delete c[id]; return c; });
+  const sum = chosen.reduce((a, m) => a + m.price * pick[m.id], 0);
+  const count = chosen.reduce((a, m) => a + pick[m.id], 0);
+
+  const typeName = type === "dinein" ? (table ? `Table ${table}` : "Dine-in") : type === "carhop" ? "Curbside" : "Takeaway";
+  const canPlace = chosen.length > 0 && (type !== "dinein" || table.trim()) && (type !== "carhop" || (vehicle.trim() && spot.trim())) && !placing;
+
+  const place = async () => {
+    if (!canPlace) return;
+    setPlacing(true);
+    const items = chosen.map((m) => ({ name: m.name, qty: pick[m.id], price: m.price }));
+    const customer = custName.trim() || (type === "dinein" ? `Table ${table}` : type === "carhop" ? `Car ${spot}` : "Walk-in");
+    await ctx.addOrder({
+      branch: br, type, items, customer,
+      table: type === "dinein" ? table.trim() : undefined,
+      vehicle: type === "carhop" ? vehicle.trim() : undefined,
+      spot: type === "carhop" ? spot.trim() : undefined,
+      source: "counter", payment: "unpaid",
+    });
+    setPlacing(false); onClose();
+  };
+
+  return (
+    <div className="hz-neworder">
+      <div className="hz-neworder-h"><span><Plus size={16} />New order at counter</span><button onClick={onClose}><X size={16} /></button></div>
+      {/* Branch (admin only) */}
+      {isAdmin && (
+        <div className="hz-no-field"><label>Branch</label><div className="hz-segt sm">{BRANCHES.map((b) => <button key={b.id} className={br === b.id ? "on" : ""} onClick={() => setBr(b.id)}>{b.name}</button>)}</div></div>
+      )}
+      {/* Order type */}
+      <div className="hz-no-field"><label>Order type</label>
+        <div className="hz-segt sm">
+          <button className={type === "dinein" ? "on" : ""} onClick={() => setType("dinein")}><UtensilsCrossed size={13} />Dine-in</button>
+          <button className={type === "takeaway" ? "on" : ""} onClick={() => setType("takeaway")}><ShoppingBag size={13} />Takeaway</button>
+          <button className={type === "carhop" ? "on" : ""} onClick={() => setType("carhop")}><Car size={13} />Curbside</button>
+        </div>
+      </div>
+      {/* Type-specific fields */}
+      {type === "dinein" && <div className="hz-no-field"><label>Table number</label><input value={table} onChange={(e) => setTable(e.target.value)} placeholder="e.g. 5" /></div>}
+      {type === "carhop" && <div className="hz-no-row"><div className="hz-no-field"><label>Vehicle</label><input value={vehicle} onChange={(e) => setVehicle(e.target.value)} placeholder="White Civic" /></div><div className="hz-no-field"><label>Spot</label><input value={spot} onChange={(e) => setSpot(e.target.value)} placeholder="Bay 2" /></div></div>}
+      <div className="hz-no-field"><label>Customer name (optional)</label><input value={custName} onChange={(e) => setCustName(e.target.value)} placeholder="Walk-in" /></div>
+
+      {/* Search + categories */}
+      <div className="hz-ai-search"><Search size={14} /><input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search items…" />{q && <button onClick={() => setQ("")}><X size={13} /></button>}</div>
+      <div className="hz-ai-cats">{cats.map((c) => <button key={c} className={cat === c ? "on" : ""} onClick={() => setCat(c)}>{c}</button>)}</div>
+      <div className="hz-no-list">
+        {shown.length === 0 && <div className="hz-ai-empty">No items found.</div>}
+        {shown.map((m) => (
+          <div className="hz-additems-row" key={m.id}>
+            <span className="hz-ai-name">{m.name}</span>
+            <span className="hz-ai-price">{rs(m.price)}</span>
+            <div className="hz-ai-qty">
+              <button onClick={() => addQty(m.id, -1)} disabled={!pick[m.id]}>−</button>
+              <b>{pick[m.id] || 0}</b>
+              <button onClick={() => addQty(m.id, 1)}>+</button>
+            </div>
+          </div>
+        ))}
+      </div>
+      {/* Summary + place */}
+      <div className="hz-no-foot">
+        <div className="hz-no-sum"><span>{count} item{count !== 1 ? "s" : ""} · {typeName}</span><b>{rs(sum)}</b></div>
+        <button className="hz-no-place" disabled={!canPlace} onClick={place}>{placing ? "Placing…" : <>Place order<ArrowRight size={15} /></>}</button>
+      </div>
+    </div>
+  );
+}
+
+/* Admin sets each branch's daily opening hours. The customer-facing site then
+   opens/closes automatically based on Pakistan time — no need to toggle by hand
+   each day (the manual toggle still works as an override to close early). */
+function HoursEditor({ ctx, branches }) {
+  const HOURS_LIST = Array.from({ length: 25 }, (_, i) => i); // 0..24
+  const set = (branchId, field, val) => {
+    ctx.setHours((prev) => ({ ...prev, [branchId]: { ...(prev[branchId] || { open: 12, close: 24 }), [field]: +val } }));
+  };
+  return (
+    <div className="hz-hourswrap">
+      <span className="hz-bs-lbl"><Clock size={14} />Opening hours<InfoTip label="About opening hours">Set when each branch takes online orders. The site opens and closes automatically at these times (Pakistan time). Customers can't place orders outside these hours. Use “12 AM” as the closing time to stay open until midnight.</InfoTip></span>
+      <div className="hz-hoursrows">
+        {branches.map((b) => { const h = ctx.hours?.[b] || { open: 12, close: 24 }; const openNow = ctx.branchIsOpen(b); return (
+          <div className="hz-hoursrow" key={b}>
+            <b>{branchName(b)}</b>
+            <span className={openNow ? "hz-openpill sm" : "hz-closedpill sm"}>{openNow ? "Open now" : "Closed now"}</span>
+            <div className="hz-hoursctl">
+              <label>Open</label>
+              <select value={h.open} onChange={(e) => set(b, "open", e.target.value)}>{HOURS_LIST.filter((x) => x < 24).map((x) => <option key={x} value={x}>{fmtHour(x)}</option>)}</select>
+              <label>Close</label>
+              <select value={h.close} onChange={(e) => set(b, "close", e.target.value)}>{HOURS_LIST.filter((x) => x >= 1).map((x) => <option key={x} value={x}>{fmtHour(x)}</option>)}</select>
+            </div>
+          </div>
+        ); })}
+      </div>
+    </div>
+  );
+}
+
 function ManagerOps({ ctx, branch, onPrint, isAdmin }) {
   const inB = (o) => branch === "all" || o.branch === branch;
+  const [newOrderOpen, setNewOrderOpen] = useState(false);
   const [dayFilter, setDayFilter] = useState("today"); // today | yesterday | week | all
   const DAY_FILTERS = [
     { id: "today", label: "Today", test: (ts) => isToday(ts) },
@@ -2714,7 +3070,13 @@ function ManagerOps({ ctx, branch, onPrint, isAdmin }) {
   const all = ctx.orders.filter(inB).filter((o) => {
     if (oqx) return String(o.q).includes(oqx) || (o.customer || "").toLowerCase().includes(oqx) || (o.phone || "").includes(oqx);
     return (dayFilter === "today" && ACTIVE(o.status)) || dayTest(o.createdAt);
-  }).sort((a, b) => (dayStart(b.createdAt) - dayStart(a.createdAt)) || (b.priority - a.priority) || (b.createdAt - a.createdAt));
+  }).sort((a, b) =>
+    /* Active (incomplete) orders always sit above completed ones. Within each
+       group, sort by order number high→low, so the newest order is at the top
+       and the oldest at the bottom — instead of the day-grouped order that made
+       the list look random. */
+    (ACTIVE(b.status) - ACTIVE(a.status)) || (b.priority - a.priority) || ((b.q || 0) - (a.q || 0))
+  );
   const active = all.filter((o) => ACTIVE(o.status));
   const revenue = all.reduce((a, b) => a + grand(b), 0);
   const branches = branch === "all" ? BRANCHES.map((b) => b.id) : [branch];
@@ -2727,16 +3089,19 @@ function ManagerOps({ ctx, branch, onPrint, isAdmin }) {
   /* Group the visible orders under date headers (Today / Yesterday / 12 Jan
      2026 …) in the order they naturally sort in — this is what actually
      keeps different days visually separated instead of one long mixed list. */
-  const groups = []; { let last = null; for (const o of all) { const lbl = dayLabel(o.createdAt); if (lbl !== last) { groups.push({ label: lbl, items: [] }); last = lbl; } groups[groups.length - 1].items.push(o); } }
+  // Orders are shown in two flat sections (Active, then Completed), each sorted
+  // by order number newest→oldest — see the render below.
   return (
     <>
-      {isAdmin && <GoLivePanel ctx={ctx} />}
       <div className="hz-mkpis">
         <Kpi icon={ShoppingBag} label="Orders" val={all.length} c="#FF6B2C" />
         <Kpi icon={Clock} label="Active Now" val={active.length} c="#FFB22C" />
         <Kpi icon={Receipt} label="Revenue" val={rs(revenue)} c="#29D3A6" />
         <Kpi icon={CheckCircle2} label="Completed" val={all.filter((o) => o.status === "completed").length} c="#5A9CFF" />
       </div>
+      {/* Take an order right from the dashboard (dine-in / takeaway / curbside). */}
+      <button className="hz-takeorder" onClick={() => setNewOrderOpen(true)}><Plus size={16} />Take a new order</button>
+      {newOrderOpen && <StaffNewOrder ctx={ctx} branch={branch} isAdmin={isAdmin} myBranch={branch === "all" ? "g91" : branch} onClose={() => setNewOrderOpen(false)} />}
       <div className="hz-branchstatus">
         <span className="hz-bs-lbl"><Building2 size={14} />Branch status<InfoTip label="About branch status">Closing a branch immediately stops customers from ordering there — it shows as “Closed” on the home page and cannot be selected at checkout.</InfoTip></span>
         {branches.map((b) => { const open = ctx.branchOpen[b];
@@ -2749,14 +3114,16 @@ function ManagerOps({ ctx, branch, onPrint, isAdmin }) {
         })}
 
       </div>
+      <HoursEditor ctx={ctx} branches={branches} />
       <div className="hz-mgrid">
         <div className="hz-card">
-          <div className="hz-card-h"><h3>Team Load</h3><span className="hz-card-sub">waiters &amp; riders</span></div>
+          <div className="hz-card-h"><h3>Team Load</h3><span className="hz-card-sub">active now · done today</span></div>
           {team.length === 0 && <Empty text="No active team here." />}
-          {team.map(({ w, b, role }) => { const n = ctx.activeCount(w); const lightest = (role === "rider" ? ctx.lightestRider(b) : ctx.lightestWaiter(b)) === w;
+          {team.map(({ w, b, role }) => { const n = ctx.activeCount(w); const done = ctx.doneCountToday(w); const lightest = (role === "rider" ? ctx.lightestRider(b) : ctx.lightestWaiter(b)) === w;
             return (<div className="hz-loadrow" key={w + b + role}><span className="hz-wp-av sm" style={{ background: `linear-gradient(135deg, ${ROLE_META[role].color}, var(--saffron))` }}>{React.createElement(ROLE_META[role].icon, { size: 15 })}</span>
               <div className="hz-load-main"><div className="hz-load-top"><b>{w}</b><span className="hz-roletag" style={{ color: ROLE_META[role].color }}>{ROLE_META[role].label}</span>{branch === "all" && <BranchTag b={b} />}{lightest && <span className="hz-nexttag">next →</span>}</div>
-                <div className="hz-bar"><span style={{ width: (n / maxLoad) * 100 + "%" }} /></div></div><span className="hz-load-n">{n}</span></div>);
+                <div className="hz-loadbar"><span style={{ width: (n / maxLoad) * 100 + "%" }} /></div></div>
+              <div className="hz-load-counts"><span className="hz-load-n" title="Active now">{n}</span><span className="hz-load-done" title="Completed today">{done} done</span></div></div>);
           })}
         </div>
         <div className="hz-card hz-orderscard">
@@ -2764,10 +3131,16 @@ function ManagerOps({ ctx, branch, onPrint, isAdmin }) {
           <div className="hz-osearch"><Search size={15} /><input value={oq} onChange={(e) => setOq(e.target.value)} placeholder="Search order # or customer name…" />{oq && <button onClick={() => setOq("")}><X size={14} /></button>}</div>
           {!oqx && <div className="hz-daychips">{DAY_FILTERS.map((d) => <button key={d.id} className={"hz-daychip" + (dayFilter === d.id ? " on" : "")} onClick={() => setDayFilter(d.id)}>{d.label}</button>)}</div>}
           {oqx && <div className="hz-searchnote">Showing all matches for “{oq}” across every date</div>}
-          {groups.length === 0 && <Empty text="No orders in this range." />}
-          {groups.map((g) => (
+          {all.length === 0 && <Empty text="No orders in this range." />}
+          {(() => {
+            const activeOrders = all.filter((o) => ACTIVE(o.status));
+            const doneOrders = all.filter((o) => !ACTIVE(o.status));
+            const sections = [];
+            if (activeOrders.length) sections.push({ label: "Active orders", items: activeOrders, kind: "active", icon: Clock, color: "#29D3A6" });
+            if (doneOrders.length) sections.push({ label: "Completed", items: doneOrders, kind: "done", icon: CheckCircle2, color: "#9B8CFF" });
+            return sections.map((g) => (
             <div key={g.label}>
-              <div className="hz-daysep"><Calendar size={12} />{g.label}<span className="hz-daysep-n">{g.items.length} order{g.items.length > 1 ? "s" : ""}</span></div>
+              <div className={"hz-daysep hz-secsep " + g.kind}><g.icon size={13} />{g.label}<span className="hz-daysep-n">{g.items.length} order{g.items.length > 1 ? "s" : ""}</span></div>
               <div className="hz-stack">{g.items.map((o) => { const T = typeMeta(o); const del = o.type === "delivery"; return (
             <div className={"hz-mrow" + (flashing(ctx, o.id) ? " flash" : "") + (o.status === "new" ? " isnew" : "")} key={o.id}>
               <div className="hz-mhead"><span className="hz-tq"><Hash size={12} />{o.q}</span><Badge s={o.status} sm /><BranchTag b={o.branch} />{ACTIVE(o.status) && <span className="hz-qpos">Q#{ctx.queue[o.id]}</span>}{(o.source === "qr" || o.source === "online" || o.source === "car") && <span className="hz-srctag">{o.source}</span>}<span className={"hz-pay " + o.payment}>{o.payment === "paid" ? "Paid" : o.payment === "pending" ? "Verify payment" : o.payment === "awaiting" ? "Awaiting payment" : "Unpaid"}</span></div>
@@ -2783,7 +3156,7 @@ function ManagerOps({ ctx, branch, onPrint, isAdmin }) {
                     <button className="hz-mini" title="Verify — online payment received" onClick={() => ctx.setPaid(o.id)}><ShieldCheck size={13} /></button>
                     <button className="hz-mini" title="Not received — switch to cash" onClick={() => ctx.setUnpaid(o.id)}><AlertTriangle size={13} /></button>
                   </>}
-                  <button className="hz-mini danger" title="Delete this order" onClick={() => { if (window.confirm(`Delete order #${o.q}? This permanently removes it and cannot be undone.`)) ctx.cancel(o.id); }}><Trash2 size={13} /></button></div>
+                  {isAdmin && <button className="hz-mini danger" title="Delete this order" onClick={() => { if (window.confirm(`Delete order #${o.q}? This permanently removes it and cannot be undone.`)) ctx.cancel(o.id); }}><Trash2 size={13} /></button>}</div>
               {/* Every stage the customer's own tracking screen shows, as clickable icons —
                   tapping one updates their screen live. */}
               {o.status !== "completed" && <StageIcons o={o} ctx={ctx} />}
@@ -2791,10 +3164,11 @@ function ManagerOps({ ctx, branch, onPrint, isAdmin }) {
               {/* Staff can keep adding items to a running order (extra drinks, etc.)
                   until it's completed. Not available to online customers. */}
               {ACTIVE(o.status) && <AddItemsBar o={o} ctx={ctx} />}
+              {ACTIVE(o.status) && <EditOrderBar o={o} ctx={ctx} />}
               {o.type === "delivery" && ACTIVE(o.status) && <DeliveryFeeBar o={o} ctx={ctx} />}
             </div>); })}</div>
             </div>
-          ))}
+          ));})()}
         </div>
       </div>
     </>
@@ -2895,7 +3269,7 @@ function Reports({ ctx, branch }) {
       <style>body{font-family:Arial,sans-serif;padding:30px;color:#111}h1{font-size:20px;margin:0}h2{font-size:12px;color:#666;font-weight:400;margin:2px 0 20px}
       table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:8px 10px;border-bottom:1px solid #ddd}th{text-align:left;background:#f4f4f4;font-size:10px;text-transform:uppercase;letter-spacing:.04em}
       .r{text-align:right}.b{font-weight:700}tr.tot td{border-top:2px solid #111;font-weight:800;font-size:14px}</style></head><body>
-      <h1>The Hunza Sizzle — ${title}</h1><h2>${branch === "all" ? "All branches" : branchName(branch)} · Generated ${new Date().toLocaleDateString("en-GB")}</h2>
+      <h1>The Hunza Sizzle — ${title}</h1><h2>${branch === "all" ? "All branches" : branchName(branch)} · Generated ${new Date().toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}</h2>
       <table><thead>${head}</thead><tbody>${rowsHtml || '<tr><td colspan="6" style="text-align:center;color:#999;padding:30px">No data for this period</td></tr>'}</tbody><tfoot>${rowsHtml ? footHtml : ""}</tfoot></table>
       <p style="margin-top:30px;font-size:10px;color:#999">Software by ${SOFTWARE_VENDOR} · ${SOFTWARE_PHONE} · The Hunza Sizzle<br>${SOFTWARE_SLOGAN}</p></body></html>`);
     w.document.close(); setTimeout(() => { w.focus(); w.print(); }, 250);
@@ -3011,24 +3385,35 @@ function Inventory({ ctx, branch, isAdmin }) {
   const stockValue = inv.reduce((a, it) => a + it.stock * lastCost(it.name, it.branch), 0);
   const [editId, setEditId] = useState(null);   // which inventory row is being edited
   const [nm, setNm] = useState(""); const [unit, setUnit] = useState(""); const [qty, setQty] = useState(""); const [cost, setCost] = useState("");
+  const [buyDate, setBuyDate] = useState("");   // optional purchase date (YYYY-MM-DD); blank = today
   const [addBranch, setAddBranch] = useState(branch === "all" ? "g91" : branch);
   const targetBranch = branch === "all" ? addBranch : branch;
-  const addStock = () => { if (!nm.trim() || !(+qty > 0)) return; ctx.buyStock(targetBranch, nm.trim(), unit.trim() || "units", +qty, +cost || 0, ctx.myName || "Manager"); setNm(""); setUnit(""); setQty(""); setCost(""); };
+  const addStock = () => {
+    if (!nm.trim() || !(+qty > 0)) return;
+    /* If the user picked a date, use noon of that day (Pakistan) so it lands on
+       the right calendar day regardless of timezone; blank = right now. */
+    const ts = buyDate ? new Date(buyDate + "T12:00:00+05:00").getTime() : now();
+    ctx.buyStock(targetBranch, nm.trim(), unit.trim() || "units", +qty, +cost || 0, ctx.myName || "Manager", ts);
+    setNm(""); setUnit(""); setQty(""); setCost(""); setBuyDate("");
+  };
   const recent = purchases.slice().sort((a, b) => b.date - a.date).slice(0, 8);
   return (
     <>
-      {/* Business snapshot — the owner's "face of the business": money spent on
-          stock vs money earned vs profit, for today and this month. */}
-      <div className="hz-bizrow">
-        <div className="hz-bizcard in"><span className="hz-biz-ic"><Boxes size={18} /></span><div><b>{rs(monthSpend)}</b><span>Stock bought · month</span><em>{rs(todaySpend)} today</em></div></div>
-        <div className="hz-bizcard sale"><span className="hz-biz-ic"><TrendingUp size={18} /></span><div><b>{rs(monthSales)}</b><span>Sales · month</span><em>{rs(todaySales)} today</em></div></div>
-        <div className={"hz-bizcard prof" + (monthProfit < 0 ? " neg" : "")}><span className="hz-biz-ic"><Wallet size={18} /></span><div><b>{rs(monthProfit)}</b><span>Gross profit · month</span><em>{marginPct}% margin</em></div></div>
-      </div>
-      <div className="hz-mkpis">
+      {/* Business snapshot — full money view (stock spend vs sales vs profit) is
+          ADMIN-ONLY. Managers see just today's sales so they can't see overall
+          profit, margins, monthly totals or stock valuation. */}
+      {isAdmin && (
+        <div className="hz-bizrow">
+          <div className="hz-bizcard in"><span className="hz-biz-ic"><Boxes size={18} /></span><div><b>{rs(monthSpend)}</b><span>Stock bought · month</span><em>{rs(todaySpend)} today</em></div></div>
+          <div className="hz-bizcard sale"><span className="hz-biz-ic"><TrendingUp size={18} /></span><div><b>{rs(monthSales)}</b><span>Sales · month</span><em>{rs(todaySales)} today</em></div></div>
+          <div className={"hz-bizcard prof" + (monthProfit < 0 ? " neg" : "")}><span className="hz-biz-ic"><Wallet size={18} /></span><div><b>{rs(monthProfit)}</b><span>Gross profit · month</span><em>{marginPct}% margin</em></div></div>
+        </div>
+      )}
+      {isAdmin && <div className="hz-mkpis">
         <Kpi icon={Package} label="Items Tracked" val={inv.length} c="#5A9CFF" />
         <Kpi icon={Boxes} label="Stock Value Now" val={rs(Math.round(stockValue))} c="#FFB22C" />
         <Kpi icon={ShoppingBag} label="Bought Today" val={rs(todaySpend)} c="#FF8A5C" />
-      </div>
+      </div>}
       <div className="hz-invlayout">
         <div className="hz-card">
           <div className="hz-card-h"><h3>Inventory</h3><span className="hz-card-sub">{inv.length} items · admin &amp; manager</span></div>
@@ -3042,8 +3427,10 @@ function Inventory({ ctx, branch, isAdmin }) {
                 <input value={qty} onChange={(e) => setQty(e.target.value.replace(/[^\d.]/g, ""))} placeholder="10" /></label>
               <label className="hz-sf-unit"><span>Unit</span>
                 <input value={unit} onChange={(e) => setUnit(e.target.value)} placeholder="kg" /></label>
-              <label className="hz-sf-cost"><span>Cost paid (optional)</span>
-                <div className="hz-costin"><em>Rs</em><input value={cost} onChange={(e) => setCost(e.target.value.replace(/[^\d]/g, ""))} placeholder="0" /></div></label>
+              {isAdmin && <label className="hz-sf-cost"><span>Cost paid (optional)</span>
+                <div className="hz-costin"><em>Rs</em><input value={cost} onChange={(e) => setCost(e.target.value.replace(/[^\d]/g, ""))} placeholder="0" /></div></label>}
+              <label className="hz-sf-date"><span>Date (optional)</span>
+                <input type="date" value={buyDate} max={new Date().toISOString().slice(0, 10)} onChange={(e) => setBuyDate(e.target.value)} /></label>
               <button className="hz-sf-btn" disabled={!nm.trim() || !(+qty > 0)} onClick={addStock}><Plus size={15} />Add stock</button>
             </div>
           </div>
@@ -3061,21 +3448,21 @@ function Inventory({ ctx, branch, isAdmin }) {
                 </div>
               </div>
               <div className="hz-inv-right">
-                {c > 0 && <div className="hz-inv-cost">~{rs(Math.round(c))}/{it.unit}</div>}
+                {isAdmin && c > 0 && <div className="hz-inv-cost">~{rs(Math.round(c))}/{it.unit}</div>}
               </div>
               <div className="hz-macts"><button className="hz-mini" title="Edit item" aria-label="Edit item" onClick={() => setEditId(it.id)}><Pencil size={13} /></button><button className="hz-mini danger" title="Remove item" aria-label="Remove item" onClick={() => { if (askConfirm(`Remove "${it.name}" from inventory?`)) ctx.deleteInventory(it.id); }}><Trash2 size={13} /></button></div>
             </div>); })}
             {inv.length === 0 && <Empty text="No items yet — add one above." />}
           </div>
         </div>
-        <div className="hz-card hz-buypanel">
+        {isAdmin && <div className="hz-card hz-buypanel">
           <div className="hz-card-h"><h3>Stock purchases</h3><span className="hz-card-sub">money spent on stock</span></div>
           <div className="hz-buysum"><div><span className="hz-buysum-l">This month</span><b>{rs(monthSpend)}</b></div><div><span className="hz-buysum-l">Today</span><b>{rs(todaySpend)}</b></div></div>
           <div className="hz-buyhist">
             {recent.length === 0 && <Empty text="No purchases logged. Add stock with a cost above." />}
             {recent.map((p) => <div className="hz-buyrow" key={p.id}><span className="hz-tq"><Boxes size={11} />{p.qty} {p.unit}</span><span className="hz-buyitem">{p.item}{branch === "all" && <BranchTag b={p.branch} />}</span><span className="hz-buycost">{rs(p.cost)}</span><span className="hz-buydate">{dayNum(p.date)} {monthShort(monthKey(p.date))}</span></div>)}
           </div>
-        </div>
+        </div>}
       </div>
     </>
   );
@@ -3605,15 +3992,22 @@ function QRCodes({ ctx, isAdmin, myBranch, branch, onPreview }) {
    2. Customer bill  — full details and prices (address for delivery, table for
       dine-in, vehicle and spot for curbside), plus fee and tax.
    The chosen one is printed via CSS `@media print` rules. */
-function PrintModal({ order: o, onClose }) {
+function PrintModal({ order: o, ctx, onClose }) {
   const [which, setWhich] = useState("both");
+  /* If items were added to this order after it was first printed, they carry an
+     `unprinted` count. This lets staff print a kitchen ticket for JUST the new
+     items (same order number) instead of re-sending the whole order. */
+  const unprintedItems = (o.items || []).filter((i) => (i.unprinted || 0) > 0);
+  const hasUnprinted = unprintedItems.length > 0;
+  const [newOnly, setNewOnly] = useState(hasUnprinted);   // default to new-items ticket when there are additions
+  const kitchenItems = newOnly ? unprintedItems.map((i) => ({ ...i, qty: i.unprinted })) : o.items;
   const printRootRef = useRef(null);
   const T = typeMeta(o);
   const fee = o.fee != null ? o.fee : (o.type === "delivery" ? 120 : 0);
   const tax = o.tax || 0;
   const tRate = o.taxRate || 0;
   const subtotal = total(o);
-  const when = new Date(o.createdAt).toLocaleString("en-GB", { day: "2-digit", month: "short", year: "numeric", hour: "numeric", minute: "2-digit" });
+  const when = new Date(o.createdAt).toLocaleString("en-GB", { day: "2-digit", month: "short", year: "numeric", hour: "numeric", minute: "2-digit", timeZone: "Asia/Karachi" });
   const typeLabel = o.type === "delivery" ? "Delivery" : o.type === "takeaway" ? "Pickup" : o.type === "carhop" ? "Curbside" : "Dine-in";
   /* @page { size: 80mm auto } SHOULD let the page end exactly where the
      receipt ends — but several Windows POS-printer drivers silently ignore
@@ -3632,6 +4026,11 @@ function PrintModal({ order: o, onClose }) {
      nothing else on the page for a confused driver to paginate against. */
   const printAs = (w) => {
     setWhich(w); // keeps the on-screen preview toggle in sync too
+    /* After printing an "added items" kitchen ticket, mark those items printed so
+       they don't get sent to the kitchen again on a later reprint. */
+    if (w === "kitchen" && newOnly && hasUnprinted && ctx && ctx.clearUnprinted) {
+      setTimeout(() => ctx.clearUnprinted(o.id), 400);
+    }
     // window.open must run synchronously, in direct response to the click —
     // wrapping it in a timeout (like the previous version did) breaks the
     // "user gesture" chain in several browsers and gets silently blocked as
@@ -3657,6 +4056,8 @@ function PrintModal({ order: o, onClose }) {
       .hz-rc-tag *{color:#fff!important;}
       .hz-rc-title{font-size:17px;font-weight:900;letter-spacing:.02em;}
       .hz-rc-title.big{font-size:20px;}
+      .hz-rc-ordernum{font-size:30px;font-weight:900;text-align:center;letter-spacing:.03em;margin:2mm 0;color:#000;-webkit-text-stroke:0.4px #000;}
+      .hz-rc-addnote{text-align:center;font-weight:900;font-size:12px;margin:1mm 0;color:#000;}
       .hz-rc-sub{font-size:11.5px;margin:0 0 1mm;}
       .hz-rc-hr{border-top:1.5px solid #000;margin:2mm 0;}
       .hz-rc-row{display:flex;justify-content:space-between;gap:6px;margin:1mm 0;font-size:12.5px;}
@@ -3705,6 +4106,13 @@ function PrintModal({ order: o, onClose }) {
     <div className={"hz-printroot show-" + which} ref={printRootRef} onClick={onClose}>
       <div className="hz-print-toolbar" onClick={(e) => e.stopPropagation()}>
         <span><Receipt size={15} />Order #{o.q} · {branchName(o.branch)}</span>
+        {hasUnprinted && (
+          <div className="hz-print-newtoggle">
+            <span>Kitchen ticket:</span>
+            <button className={newOnly ? "on" : ""} onClick={() => setNewOnly(true)}>Added items only</button>
+            <button className={!newOnly ? "on" : ""} onClick={() => setNewOnly(false)}>Full order</button>
+          </div>
+        )}
         <div className="hz-print-btns">
           <button className="hz-printbtn kit" onClick={() => printAs("kitchen")}><ChefHat size={14} />Print Kitchen Ticket</button>
           <button className="hz-printbtn bill" onClick={() => printAs("bill")}><Receipt size={14} />Print Customer Bill</button>
@@ -3715,17 +4123,19 @@ function PrintModal({ order: o, onClose }) {
       <div className="hz-receipts" onClick={(e) => e.stopPropagation()}>
         {/* 1) KITCHEN TICKET — no prices */}
         <div className="hz-receipt kitchen">
-          <div className="hz-rc-tag">KITCHEN COPY</div>
-          <div className="hz-rc-title">KITCHEN TICKET</div>
+          <div className="hz-rc-tag">{newOnly ? "KITCHEN COPY · ADDED ITEMS" : "KITCHEN COPY"}</div>
+          <div className="hz-rc-title">{newOnly ? "ADDED ITEMS" : "KITCHEN TICKET"}</div>
           <div className="hz-rc-sub">De-Hunza Sizzle · {branchName(o.branch)}</div>
           <div className="hz-rc-hr" />
-          <div className="hz-rc-row"><span>Order</span><b>#{o.q}</b></div>
+          <div className="hz-rc-ordernum">ORDER #{o.q}</div>
+          {newOnly && <div className="hz-rc-addnote">** ADDITION TO EXISTING ORDER **</div>}
+          <div className="hz-rc-hr" />
           <div className="hz-rc-row"><span>Type</span><b>{typeLabel}</b></div>
           <div className="hz-rc-row"><span>{o.type === "dinein" ? "Table" : o.type === "carhop" ? "Vehicle" : o.type === "delivery" ? "For" : "Name"}</span><b>{o.type === "dinein" ? (o.table || "—") : o.type === "carhop" ? `${o.vehicle} · ${o.spot}` : o.customer}</b></div>
-          <div className="hz-rc-row"><span>Time</span><b>{clock(o.createdAt)}</b></div>
+          <div className="hz-rc-row"><span>Time</span><b>{clock(now())}</b></div>
           <div className="hz-rc-hr" />
           <table className="hz-rc-items"><tbody>
-            {o.items.map((i, k) => <tr key={k}><td className="qty">{i.qty}×</td><td>{i.name}</td></tr>)}
+            {kitchenItems.map((i, k) => <tr key={k}><td className="qty">{i.qty}×</td><td>{i.name}</td></tr>)}
           </tbody></table>
           {o.notes && <><div className="hz-rc-hr" /><div className="hz-rc-note">NOTE: {o.notes}</div></>}
           <div className="hz-rc-hr" />
@@ -3739,7 +4149,8 @@ function PrintModal({ order: o, onClose }) {
           <div className="hz-rc-sub">{BRANCHES.find((b) => b.id === o.branch)?.addr}</div>
           <div className="hz-rc-sub">Sales Receipt</div>
           <div className="hz-rc-hr" />
-          <div className="hz-rc-row"><span>Order</span><b>#{o.q}</b></div>
+          <div className="hz-rc-ordernum">ORDER #{o.q}</div>
+          <div className="hz-rc-hr" />
           <div className="hz-rc-row"><span>Date</span><b>{when}</b></div>
           <div className="hz-rc-row"><span>Type</span><b>{typeLabel}</b></div>
           <div className="hz-rc-row"><span>Customer</span><b>{o.customer}</b></div>
@@ -3824,10 +4235,12 @@ const CSS = `
 .hz-icbtn{position:relative;width:36px;height:36px;border-radius:10px;display:grid;place-items:center;background:var(--surface);border:1px solid var(--border);color:var(--text);transition:transform .14s,border-color .15s;}
 .hz-icbtn:active{transform:scale(.9);}
 .hz-bellwrap{position:relative;}
+.hz-bellbtn{cursor:pointer;}
+.hz-bellbtn *{pointer-events:none;}
 .hz-icbtn.hasnew{border-color:var(--ember);color:var(--ember);}
 .hz-belldot{position:absolute;top:-6px;right:-6px;min-width:17px;height:17px;padding:0 4px;border-radius:99px;background:var(--rose);color:#fff;font-size:10px;font-weight:800;display:grid;place-items:center;box-shadow:0 0 0 2px var(--bg);animation:hz-bellpop 1.8s ease-in-out infinite;}
 @keyframes hz-bellpop{0%,100%{transform:scale(1);}50%{transform:scale(1.14);}}
-.hz-bellpanel{position:absolute;top:44px;right:0;z-index:40;width:290px;max-height:380px;overflow-y:auto;background:var(--surface);border:1px solid var(--border);border-radius:14px;box-shadow:0 20px 50px -18px rgba(0,0,0,.6);padding:6px;}
+.hz-bellpanel{position:fixed;top:56px;right:14px;z-index:500;width:min(320px,calc(100vw - 28px));max-height:70vh;overflow-y:auto;background:var(--surface);border:1px solid var(--border);border-radius:14px;box-shadow:0 20px 50px -18px rgba(0,0,0,.6);padding:6px;}
 .hz-bellpanel-h{display:flex;align-items:center;justify-content:space-between;padding:8px 10px;font-size:13px;}
 .hz-bellpanel-h button{color:var(--muted);}
 .hz-bellempty{padding:20px;text-align:center;color:var(--muted);font-size:12.5px;}
@@ -3880,7 +4293,42 @@ const CSS = `
 .hz-additems-open{margin-top:10px;}
 .hz-additems-btn{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;color:var(--ember);background:color-mix(in srgb,var(--ember) 8%,transparent);border:1px dashed var(--ember);border-radius:9px;padding:7px 12px;cursor:pointer;}
 .hz-additems-btn:hover{background:color-mix(in srgb,var(--ember) 14%,transparent);}
+.hz-addmore-btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;padding:14px;margin-top:14px;border-radius:12px;background:color-mix(in srgb,var(--ember) 12%,transparent);border:1px dashed color-mix(in srgb,var(--ember) 45%,transparent);color:var(--ember);font-weight:700;font-size:14px;cursor:pointer;}
+.hz-addmore{margin-top:14px;border:1px solid var(--border);border-radius:16px;padding:14px;background:var(--surface);padding-bottom:90px;}
+.hz-addmore-h{display:flex;align-items:center;justify-content:space-between;font-weight:800;font-size:15px;color:var(--text);margin-bottom:12px;}
+.hz-addmore-h span{display:flex;align-items:center;gap:8px;}
+.hz-addmore-h button{color:var(--muted);display:flex;}
+.hz button.hz-takeorder,.hz-takeorder{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;box-sizing:border-box;padding:15px;margin-bottom:14px;border-radius:12px;background:#FF6B2C;background-image:linear-gradient(135deg,#FF6B2C,#FFB22C);color:#fff;font-weight:800;font-size:14.5px;border:none;cursor:pointer;box-shadow:0 8px 22px -10px rgba(255,107,44,.7);}
+.hz button.hz-takeorder:hover{filter:brightness(1.05);}
+.hz-neworder{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:16px;margin-bottom:16px;}
+.hz-neworder-h{display:flex;align-items:center;justify-content:space-between;font-weight:800;font-size:15px;color:var(--text);margin-bottom:14px;}
+.hz-neworder-h span{display:flex;align-items:center;gap:8px;}
+.hz-neworder-h button{color:var(--muted);display:flex;}
+.hz-no-field{margin-bottom:11px;}
+.hz-no-field label{display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:5px;}
+.hz-no-field input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:9px;background:var(--surface2);border:1px solid var(--border);color:var(--text);font-size:14px;outline:none;}
+.hz-no-row{display:flex;gap:10px;}
+.hz-no-row .hz-no-field{flex:1;}
+.hz-no-list{max-height:280px;overflow-y:auto;margin:6px 0 10px;border:1px solid var(--border);border-radius:10px;padding:6px;}
+.hz-no-foot{border-top:1px solid var(--border);padding-top:12px;}
+.hz-no-sum{display:flex;justify-content:space-between;align-items:center;font-size:14px;color:var(--text);margin-bottom:10px;}
+.hz-no-sum b{font-size:17px;font-weight:800;color:var(--ember);}
+.hz button.hz-no-place,.hz-no-place{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;box-sizing:border-box;padding:14px;border-radius:11px;background:#FF6B2C;background-image:linear-gradient(135deg,#FF6B2C,#FFB22C);color:#fff;font-weight:800;font-size:14px;border:none;cursor:pointer;}
+.hz-no-place:disabled{opacity:.5;cursor:not-allowed;}
 .hz-additems{margin-top:10px;background:var(--surface2);border:1px solid var(--border);border-radius:12px;padding:10px;}
+.hz-editorder-open{margin-top:8px;}
+.hz-editorder-btn{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:#5A9CFF;background:color-mix(in srgb,#5A9CFF 12%,transparent);border:1px solid color-mix(in srgb,#5A9CFF 30%,transparent);padding:7px 13px;border-radius:9px;cursor:pointer;}
+.hz-editorder{margin-top:10px;background:var(--surface2);border:1px solid color-mix(in srgb,#5A9CFF 35%,transparent);border-radius:12px;padding:12px;}
+.hz-editorder-items{margin:8px 0;}
+.hz-editorder-rm{width:28px;height:28px;display:grid;place-items:center;border-radius:8px;background:color-mix(in srgb,#FF5470 12%,transparent);color:#FF5470;border:none;cursor:pointer;flex-shrink:0;}
+.hz-editorder-rm:hover{background:#FF5470;color:#fff;}
+.hz-ai-search{display:flex;align-items:center;gap:8px;background:var(--surface);border:1px solid var(--border);border-radius:9px;padding:8px 11px;margin-bottom:8px;color:var(--muted);}
+.hz-ai-search input{flex:1;background:none;border:none;color:var(--text);font-size:13px;outline:none;}
+.hz-ai-search button{color:var(--muted);display:flex;}
+.hz-ai-cats{display:flex;gap:6px;overflow-x:auto;padding-bottom:8px;margin-bottom:6px;-webkit-overflow-scrolling:touch;}
+.hz-ai-cats button{white-space:nowrap;font-size:12px;font-weight:600;padding:6px 13px;border-radius:99px;background:var(--surface);border:1px solid var(--border);color:var(--muted);cursor:pointer;transition:.14s;flex-shrink:0;}
+.hz-ai-cats button.on{background:var(--ember);border-color:var(--ember);color:#fff;}
+.hz-ai-empty{text-align:center;color:var(--muted);font-size:13px;padding:16px;}
 .hz-additems-h{display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:800;color:var(--text);margin-bottom:8px;}
 .hz-additems-h span{display:flex;align-items:center;gap:6px;}
 .hz-additems-h svg{color:var(--ember);}
@@ -3953,17 +4401,28 @@ const CSS = `
 .hz-fcard-p{font-family:var(--fm);font-weight:700;font-size:15px;color:var(--ember);}
 .hz-addbtn2{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;color:#fff;background:linear-gradient(135deg,var(--ember),var(--saffron));box-shadow:0 4px 12px -4px var(--ember);transition:transform .18s;}
 .hz-addbtn2:hover{transform:scale(1.08) rotate(90deg);}.hz-addbtn2:active{transform:scale(.95);}
-.hz-floatcart{position:fixed;left:16px;right:16px;bottom:16px;z-index:60;width:auto;display:flex;align-items:center;gap:10px;justify-content:center;padding:14px;border-radius:13px;font-size:13.5px;font-weight:700;color:#fff;background:linear-gradient(135deg,var(--ember),var(--saffron));box-shadow:0 14px 36px -12px var(--ember);margin-top:6px;transition:transform .12s;}
-.hz-floatcart:active{transform:scale(.99);}
-.hz-floatcart.wide:active{transform:translateX(-50%) scale(.99);}
+.hz button.hz-floatcart,.hz-floatcart{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:200;width:calc(100% - 32px);max-width:728px;box-sizing:border-box;overflow:hidden;display:flex;align-items:center;gap:10px;justify-content:center;padding:16px;border-radius:13px;font-size:14px;font-weight:800;color:#fff;background:#FF6B2C;background-image:linear-gradient(135deg,#FF6B2C,#FFB22C);box-shadow:0 14px 36px -10px rgba(0,0,0,.55),0 2px 8px rgba(0,0,0,.4);cursor:pointer;border:none;transition:filter .15s;}
+.hz-floatcart:hover{filter:brightness(1.05);}
 .hz-menuwrap,.hz-menu-list,.hz-oflow{padding-bottom:96px;}
 .hz-floatcart span{background:rgba(255,255,255,.22);padding:3px 9px;border-radius:99px;}.hz-floatcart b{font-family:var(--fm);}
 .hz-cartcount{display:inline-flex;align-items:center;gap:5px;}
 
 .hz-cosum{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:13px;display:flex;flex-direction:column;gap:7px;margin-bottom:16px;}
-.hz-cosum>div{display:flex;justify-content:space-between;font-size:12.5px;color:var(--muted);}
+.hz-cosum-item{display:flex;align-items:center;gap:10px;padding:6px 0;border-bottom:1px dashed var(--border);}
+.hz-cosum-item:last-of-type{border-bottom:none;}
+.hz-cosum-nm{flex:1;font-size:13px;font-weight:600;color:var(--text);min-width:0;}
+.hz-cosum-qty{display:inline-flex;align-items:center;gap:9px;background:var(--surface2);border:1px solid var(--border);border-radius:9px;padding:3px 4px;}
+.hz-cosum-qty button{width:26px;height:26px;display:grid;place-items:center;border-radius:7px;background:var(--surface);color:var(--text);border:none;cursor:pointer;transition:.14s;}
+.hz-cosum-qty button:hover{background:var(--ember);color:#fff;}
+.hz-cosum-qty b{font-family:var(--fm);font-size:13px;min-width:16px;text-align:center;}
+.hz-cosum-amt{font-size:13px;font-weight:700;min-width:64px;text-align:right;}
+.hz-cosum-rm{width:28px;height:28px;display:grid;place-items:center;border-radius:8px;background:color-mix(in srgb,#FF5470 12%,transparent);color:#FF5470;border:none;cursor:pointer;transition:.14s;flex-shrink:0;}
+.hz-cosum-rm:hover{background:#FF5470;color:#fff;}
+.hz-cosum-empty{text-align:center;font-size:13px;color:var(--muted);padding:12px 0;}
+.hz-linkbtn{background:none;border:none;color:var(--ember);font-weight:700;cursor:pointer;font-size:13px;}
+.hz-cosum-line{display:flex;justify-content:space-between;font-size:12.5px;color:var(--muted);padding-top:2px;}
 .hz-cosum b{font-family:var(--fm);color:var(--text);}
-.hz-cosum-t{border-top:1px solid var(--border);padding-top:8px;font-weight:700;color:var(--text)!important;}
+.hz-cosum-t{display:flex;justify-content:space-between;border-top:1px solid var(--border);padding-top:8px;font-weight:700;color:var(--text)!important;}
 .hz-paypick{display:grid;grid-template-columns:1fr 1fr;gap:9px;}
 .hz-payinfo{background:var(--surface2);border:1px solid var(--border);border-radius:13px;padding:14px;display:flex;flex-direction:column;gap:8px;}
 .hz-payinfo-h{display:flex;align-items:center;gap:7px;font-size:12.5px;font-weight:800;color:var(--text);margin-bottom:2px;}
@@ -4110,10 +4569,12 @@ const CSS = `
 .hz-load-main{flex:1;min-width:0;}
 .hz-load-top{display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:6px;flex-wrap:wrap;}
 .hz-nexttag{font-size:9.5px;font-weight:700;color:var(--jade);background:color-mix(in srgb,var(--jade) 14%,transparent);padding:2px 7px;border-radius:99px;text-transform:uppercase;}
-.hz-bar{height:7px;border-radius:99px;background:var(--surface2);overflow:hidden;}
-.hz-bar span{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--ember),var(--saffron));transition:width .4s;}
-.hz-bar.warn span{background:linear-gradient(90deg,var(--rose),var(--saffron));}
+.hz-loadbar{height:7px;border-radius:99px;background:var(--surface2);overflow:hidden;}
+.hz-loadbar span{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--ember),var(--saffron));transition:width .4s;}
+.hz-loadbar.warn span{background:linear-gradient(90deg,var(--rose),var(--saffron));}
 .hz-load-n{font-family:var(--fm);font-weight:700;font-size:15px;}
+.hz-load-counts{display:flex;flex-direction:column;align-items:flex-end;gap:2px;min-width:52px;}
+.hz-load-done{font-size:10.5px;font-weight:700;color:#29D3A6;background:color-mix(in srgb,#29D3A6 14%,transparent);padding:1px 7px;border-radius:99px;white-space:nowrap;}
 .hz-wp-av{width:38px;height:38px;border-radius:11px;background:linear-gradient(135deg,var(--jade),var(--saffron));color:#0c0a08;display:grid;place-items:center;font-weight:800;font-family:var(--fd);flex-shrink:0;}
 .hz-wp-av.sm{width:32px;height:32px;font-size:14px;border-radius:9px;color:#fff;}
 .hz-mrow,.hz-billrow{background:var(--bg2);border:1px solid var(--border);border-radius:14px;padding:12px;}
@@ -4224,6 +4685,14 @@ const CSS = `
 .hz-closedpill{font-size:10px;font-weight:700;color:var(--rose);background:color-mix(in srgb,var(--rose) 14%,transparent);padding:3px 9px;border-radius:99px;text-transform:uppercase;}
 .hz-hbranch.closed{opacity:.72;}
 .hz-branchstatus{display:flex;align-items:center;gap:14px;flex-wrap:wrap;background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:12px 15px;margin-bottom:14px;}
+.hz-hourswrap{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:14px 15px;margin-bottom:14px;}
+.hz-hoursrows{margin-top:10px;display:flex;flex-direction:column;gap:10px;}
+.hz-hoursrow{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 12px;background:var(--surface2);border:1px solid var(--border);border-radius:11px;}
+.hz-hoursrow>b{min-width:90px;}
+.hz-hoursctl{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-left:auto;}
+.hz-hoursctl label{font-size:12px;color:var(--muted);font-weight:600;}
+.hz-hoursctl select{padding:8px 10px;border-radius:8px;background:var(--surface);border:1px solid var(--border);color:var(--text);font-size:13px;font-weight:600;cursor:pointer;outline:none;}
+.hz-openpill.sm,.hz-closedpill.sm{font-size:11px;padding:3px 9px;}
 /* Reports table */
 .hz-repcats{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;}
 .hz-repcat{display:inline-flex;align-items:center;gap:7px;padding:9px 15px;border-radius:10px;font-size:13px;font-weight:700;color:var(--muted);background:var(--surface2);border:1px solid var(--border);cursor:pointer;transition:.15s;}
@@ -4290,6 +4759,11 @@ const CSS = `
 .hz-daychip:hover{border-color:var(--ember);color:var(--text);}
 .hz-daychip.on{color:#fff;background:linear-gradient(135deg,var(--ember),var(--saffron));border-color:transparent;}
 .hz-daysep{display:flex;align-items:center;gap:6px;font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin:16px 0 8px;padding-bottom:6px;border-bottom:1px dashed var(--border);}
+.hz-secsep{font-size:13px;font-weight:800;padding:9px 14px;border-radius:11px;border-bottom:none;margin:18px 0 12px;letter-spacing:.02em;}
+.hz-secsep.active{color:#0c6b52;background:color-mix(in srgb,#29D3A6 18%,transparent);border:1px solid color-mix(in srgb,#29D3A6 45%,transparent);}
+.hz-secsep.done{color:#5b4fb0;background:color-mix(in srgb,#9B8CFF 16%,transparent);border:1px solid color-mix(in srgb,#9B8CFF 40%,transparent);}
+[data-theme="dark"] .hz-secsep.active{color:#5ff0c8;}
+[data-theme="dark"] .hz-secsep.done{color:#c3b8ff;}
 .hz-daysep:first-child{margin-top:0;}
 .hz-daysep-n{margin-left:auto;font-weight:600;text-transform:none;letter-spacing:0;color:var(--muted);opacity:.8;}
 .hz-bs-lbl{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;}
@@ -4297,6 +4771,9 @@ const CSS = `
 .hz-bs-item b{font-size:13px;}
 .hz-bs-dot{width:8px;height:8px;border-radius:50%;}
 .hz-bs-item.open .hz-bs-dot{background:var(--jade);box-shadow:0 0 0 3px color-mix(in srgb,var(--jade) 22%,transparent);}
+.hz-hidebtn{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:700;padding:5px 10px;border-radius:8px;background:var(--surface2);border:1px solid var(--border);color:var(--muted);cursor:pointer;margin-left:6px;}
+.hz-hidebtn.on{background:color-mix(in srgb,#FF5470 15%,transparent);border-color:color-mix(in srgb,#FF5470 40%,transparent);color:#FF5470;}
+.hz-bs-item.hidden{opacity:.7;}
 .hz-bs-item.closed .hz-bs-dot{background:var(--rose);}
 .hz-bs-item.closed b{color:var(--muted);}
 .hz-bs-state{font-size:10.5px;font-weight:700;text-transform:uppercase;}
@@ -4310,7 +4787,7 @@ const CSS = `
 .hz-omenu-head{margin-bottom:14px;}
 .hz-omenu-head h2{font-size:24px;font-weight:800;}
 .hz-omenu-head span{font-size:12.5px;color:var(--muted);}
-.hz-floatcart.wide{max-width:760px;left:50%;right:auto;transform:translateX(-50%);width:calc(100% - 32px);margin:0;}
+.hz-floatcart:active{transform:translateX(-50%) scale(.99);}
 
 .hz-emptybox{display:flex;align-items:center;gap:8px;justify-content:center;color:var(--muted);font-size:12.5px;padding:24px 14px;text-align:center;}
 .hz-toasts{position:fixed;bottom:18px;right:18px;z-index:60;display:flex;flex-direction:column;gap:9px;max-width:330px;}
@@ -4329,7 +4806,11 @@ const CSS = `
 @keyframes ringPulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--jade) 55%,transparent);}70%{box-shadow:0 0 0 8px transparent;}100%{box-shadow:0 0 0 0 transparent;}}
 @keyframes barSlide{to{background-position:200% 0;}}
 @keyframes floatY{0%,100%{transform:translateY(0);}50%{transform:translateY(-8px);}}
-.hz-screen,.hz-owrap{animation:hzUp .5s cubic-bezier(.2,.7,.2,1);}
+.hz-screen{animation:hzUp .5s cubic-bezier(.2,.7,.2,1);}
+/* NOTE: .hz-owrap (the customer ordering page) must NOT have a transform/
+   animation — a CSS transform on an ancestor makes position:fixed anchor to
+   that ancestor instead of the viewport, which was trapping the floating
+   Checkout button mid-page instead of pinning it to the bottom of the screen. */
 :where(.hz-kpis,.hz-mkpis,.hz-mgrid,.hz-staffgrid,.hz-kcols,.hz-menugrid2,.hz-stack,.hz-catpills,.hz-modecards,.hz-branchcards)>*{animation:hzUp .5s cubic-bezier(.2,.7,.2,1) backwards;}
 :where(.hz-kpis,.hz-mkpis,.hz-mgrid,.hz-staffgrid,.hz-kcols,.hz-menugrid2,.hz-stack,.hz-catpills,.hz-modecards,.hz-branchcards)>*:nth-child(1){animation-delay:.02s;}
 :where(.hz-kpis,.hz-mkpis,.hz-mgrid,.hz-staffgrid,.hz-kcols,.hz-menugrid2,.hz-stack,.hz-catpills,.hz-modecards,.hz-branchcards)>*:nth-child(2){animation-delay:.07s;}
@@ -4341,8 +4822,12 @@ const CSS = `
 .hz-card,.hz-ticket,.hz-worder,.hz-mrow,.hz-billrow,.hz-fcard,.hz-kpi,.hz-loginbox,.hz-mitemrow,.hz-userrow,.hz-reqrow,.hz-modecard,.hz-branchcard{box-shadow:0 1px 2px color-mix(in srgb,var(--ember) 6%,rgba(0,0,0,.05)),0 16px 32px -22px color-mix(in srgb,var(--ember) 22%,rgba(0,0,0,.65));transition:box-shadow .22s cubic-bezier(.2,.7,.2,1),transform .22s cubic-bezier(.2,.7,.2,1),border-color .2s;}
 .hz-modecard:hover,.hz-branchcard:hover{border-color:color-mix(in srgb,var(--ember) 35%,var(--border));box-shadow:0 4px 10px color-mix(in srgb,var(--ember) 8%,rgba(0,0,0,.06)),0 22px 40px -20px color-mix(in srgb,var(--ember) 22%,rgba(0,0,0,.6));}
 .hz[data-theme="light"] .hz-card,.hz[data-theme="light"] .hz-fcard,.hz[data-theme="light"] .hz-kpi,.hz[data-theme="light"] .hz-loginbox,.hz[data-theme="light"] .hz-modecard,.hz[data-theme="light"] .hz-branchcard{box-shadow:0 1px 2px rgba(120,80,40,.06),0 18px 36px -24px rgba(120,70,30,.45);}
-.hz-bar::after,.hz-obar::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:1.5px;background:linear-gradient(90deg,transparent,var(--ember),var(--saffron),transparent);background-size:200% 100%;animation:barSlide 7s linear infinite;opacity:.55;}
-.hz-cta,.hz-floatcart,.hz-onlinecta{position:relative;overflow:hidden;}
+.hz-bar::after,.hz-obar::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:1.5px;background:linear-gradient(90deg,transparent,var(--ember),var(--saffron),transparent);background-size:200% 100%;animation:barSlide 7s linear infinite;opacity:.55;pointer-events:none;}
+.hz-cta,.hz-onlinecta{position:relative;overflow:hidden;}
+/* NOTE: .hz-floatcart is intentionally NOT in the rule above. It needs
+   position:fixed to pin to the bottom of the screen; including it here set
+   position:relative and made it scroll away with the page. Its sheen overlay
+   below still works because the button already establishes its own stacking. */
 .hz-cta::after,.hz-floatcart::after{content:"";position:absolute;top:0;left:-60%;width:38%;height:100%;background:linear-gradient(90deg,transparent,rgba(255,255,255,.4),transparent);transform:skewX(-20deg);pointer-events:none;}
 .hz-cta:hover::after,.hz-floatcart:hover::after{animation:sheen .75s ease;}
 @keyframes sheen{to{left:135%;}}
@@ -4620,7 +5105,9 @@ a.hz-hbranch-addr:hover{color:var(--ember);}
 .hz-invlayout>.hz-card{min-width:0;}
 
 /* Add / restock form — labelled grid so nothing gets clipped. */
-.hz-stockform{display:grid;grid-template-columns:minmax(0,2fr) 80px 90px minmax(0,1.4fr) auto;gap:10px;align-items:end;}
+.hz-stockform{display:grid;grid-template-columns:minmax(0,2fr) 80px 90px minmax(0,1.4fr) minmax(0,1.3fr) auto;gap:10px;align-items:end;}
+.hz-sf-date input{width:100%;box-sizing:border-box;padding:9px 10px;border-radius:9px;background:var(--surface);border:1px solid var(--border);color:var(--text);font-size:13px;outline:none;font-family:inherit;}
+.hz-sf-date input::-webkit-calendar-picker-indicator{filter:invert(.6);cursor:pointer;}
 .hz-stockform label{display:flex;flex-direction:column;gap:5px;min-width:0;}
 .hz-stockform label>span{font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);}
 .hz-stockform input{width:100%;min-width:0;padding:10px 11px;border-radius:10px;border:1px solid var(--border);background:var(--surface);color:var(--text);font-size:13px;font-family:inherit;outline:none;transition:.15s;}
@@ -4689,6 +5176,7 @@ a.hz-hbranch-addr:hover{color:var(--ember);}
 @media(max-width:820px){
   .hz-stockform{grid-template-columns:minmax(0,1fr) 76px 84px;}
   .hz-sf-cost{grid-column:1 / 3;}
+  .hz-sf-date{grid-column:3 / 4;}
   .hz-sf-btn{grid-column:3 / 4;align-self:end;padding:0 10px;}
 }
 @media(max-width:520px){
@@ -4720,7 +5208,10 @@ a.hz-hbranch-addr:hover{color:var(--ember);}
 .hz-buypanel .hz-buyitem{font-size:12px;}
 
 .hz-printroot{position:fixed;inset:0;z-index:200;background:rgba(10,8,6,.72);backdrop-filter:blur(3px);display:flex;flex-direction:column;align-items:center;overflow:auto;padding:20px;}
-.hz-print-toolbar{width:100%;max-width:760px;display:flex;align-items:center;justify-content:space-between;gap:12px;color:#fff;margin-bottom:16px;font-weight:700;font-size:13px;}
+.hz-print-toolbar{width:100%;max-width:760px;display:flex;align-items:center;justify-content:space-between;gap:12px;color:#fff;margin-bottom:16px;font-weight:700;font-size:13px;flex-wrap:wrap;}
+.hz-print-newtoggle{display:flex;align-items:center;gap:6px;font-size:12px;color:rgba(255,255,255,.7);flex-wrap:wrap;}
+.hz-print-newtoggle button{font-size:11.5px;font-weight:700;padding:5px 11px;border-radius:8px;background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.2);color:#fff;cursor:pointer;}
+.hz-print-newtoggle button.on{background:var(--ember);border-color:var(--ember);color:#fff;}
 .hz-print-toolbar>span{display:inline-flex;align-items:center;gap:7px;}
 .hz-print-toolbar>div{display:flex;gap:9px;}
 .hz-print-toolbar .hz-ghost{background:rgba(255,255,255,.14);border-color:transparent;color:#fff;}
@@ -4734,6 +5225,8 @@ a.hz-hbranch-addr:hover{color:var(--ember);}
 .hz-rc-tag.alt{background:#E85518;}
 .hz-rc-title{font-family:var(--fd);font-weight:800;font-size:18px;text-align:center;letter-spacing:.02em;}
 .hz-rc-title.big{font-size:22px;}
+.hz-rc-ordernum{font-size:30px;font-weight:900;text-align:center;letter-spacing:.03em;margin:8px 0;color:#000;}
+.hz-rc-addnote{text-align:center;font-weight:900;font-size:12px;color:#000;}
 .hz-rc-sub{text-align:center;font-size:10.5px;color:#555;}
 .hz-rc-hr{border-top:1px dashed #bbb;margin:9px 0;}
 .hz-rc-row{display:flex;justify-content:space-between;gap:10px;}
@@ -4842,7 +5335,7 @@ a.hz-hbranch-addr:hover{color:var(--ember);}
 /* iOS safe areas (notch) */
 .hz-bar,.hz-obar{padding-left:max(14px,env(safe-area-inset-left));padding-right:max(14px,env(safe-area-inset-right));}
 .hz-wrap,.hz-owrap{padding-bottom:calc(28px + env(safe-area-inset-bottom));}
-.hz-floatcart{bottom:calc(18px + env(safe-area-inset-bottom));}
+.hz-floatcart{bottom:calc(18px + env(safe-area-inset-bottom));transform:translateX(-50%);}
 
 @media(max-width:900px){
   /* tab bars scroll horizontally instead of squashing */
@@ -4886,7 +5379,7 @@ a.hz-hbranch-addr:hover{color:var(--ember);}
   .hz-userrow{flex-wrap:wrap;}
   .hz-dutywrap{width:100%;justify-content:flex-end;}
   /* notifications panel fits screen */
-  .hz-bellpanel{width:min(300px,calc(100vw - 28px));right:-8px;}
+  .hz-bellpanel{right:10px;left:10px;width:auto;}
   /* print preview */
   .hz-print-toolbar{flex-direction:column;align-items:stretch;gap:10px;}
   .hz-print-btns{flex-direction:column;}
