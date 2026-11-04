@@ -2,14 +2,14 @@ import React, { useState, useEffect, useRef, useMemo } from "react";
 import {
   Flame, Sun, Moon, ChefHat, Store, Car, ShoppingBag, QrCode, Clock, Bell,
   Star, Plus, Minus, Check, ArrowRight, Play, Pause, LogOut, ClipboardList,
-  User, Hash, Receipt, Trash2, ChevronRight, ChevronLeft, ShieldCheck, Users, Eye, EyeOff,
+  User, Hash, Receipt, Trash2, ChevronRight, ChevronLeft, ShieldCheck, Users, Eye, EyeOff, Percent, Tag, LayoutGrid, Table2,
   CircleAlert, MapPin, CheckCircle2, Soup, UserPlus, KeyRound, Wallet,
   Lock, Package, AlertTriangle, PackagePlus, X, Search, Printer,
   ImagePlus, UtensilsCrossed, Truck, Bike, Home, Phone, CreditCard, Banknote,
   Building2, Navigation, ShoppingCart, BarChart3, TrendingUp, Boxes, Calendar, Pencil, Info, Wifi, WifiOff,
 } from "lucide-react";
 import { db, FIREBASE_READY, authReady } from "./firebase";
-import { doc, collection, getDoc, getDocs, setDoc, updateDoc, deleteDoc, onSnapshot, writeBatch, runTransaction, query, orderBy, limit } from "firebase/firestore";
+import { doc, collection, getDoc, getDocs, setDoc, updateDoc, deleteDoc, deleteField, onSnapshot, writeBatch, runTransaction, query, orderBy, limit } from "firebase/firestore";
 
 // Firestore rejects `undefined` field values outright (throws synchronously).
 // Several order fields are intentionally undefined (e.g. `table` on a delivery
@@ -211,7 +211,18 @@ const BRANCHES = [
     addr: "I-8 Markaz, Islamabad",
     map: "https://www.google.com/maps/search/?api=1&query=De+Hunza+Sizzle+I-8+M39F%2BGW4+I-8+Markaz+Islamabad+Pakistan",
   },
+  {
+    /* F-7 is an internal/back-office branch: it never appears on the public
+       website or customer order flow (internal: true hides it there). Staff use
+       it only for tracking its inventory and recording its sales. */
+    id: "f7", name: "F-7", area: "Islamabad", internal: true,
+    addr: "F-7 Markaz, Islamabad",
+    map: "https://www.google.com/maps/search/?api=1&query=De+Hunza+Sizzle+F-7+Markaz+Islamabad+Pakistan",
+  },
 ];
+/* Branches customers can see and order from (the public ones). Internal branches
+   like F-7 are excluded everywhere on the customer side. */
+const PUBLIC_BRANCHES = BRANCHES.filter((b) => !b.internal);
 const branchName = (id) => BRANCHES.find((b) => b.id === id)?.name || id;
 const menuForBranch = (menu, b) => menu.filter((m) => m.available && (!m.branches || m.branches.includes(b)));
 
@@ -262,6 +273,15 @@ const DEMO_MODE = false;
    NOTE: for these to work on a live host, unknown paths must serve index.html —
    see vercel.json in the project root.                                        */
 const STAFF_PATHS = ["/admin", "/staff", "/login", "/manager", "/waiter", "/rider", "/cashier", "/kitchen", "/team"];
+/* Common inventory / expense items shown in the Inventory dropdown. Staff pick
+   from these for consistency, or choose "Other…" to type a new one. Edit this
+   list to add more standard items. */
+const INVENTORY_ITEMS = [
+  "Maida", "Rice", "Chicken", "Beef", "Disposable", "Qasim", "Roti", "Oil",
+  "Petrol", "Pasta", "Staff salary", "Gadi repairing", "Light bill", "Gas bill",
+  "Repairing flat", "Bill", "Milk", "Cold drink", "Staff food", "Noodles",
+  "Masala", "Katchup", "Soya sauce", "Sauce",
+];
 
 /* Rejects PINs that are trivial to guess (1234, 0000, 1111 …). A 4-digit PIN has
    only 10,000 combinations, so weak ones are the first an attacker tries. */
@@ -409,8 +429,11 @@ const nextId = (list, prefix) => {
   return prefix + (max + 1);
 };
 const total = (o) => o.items.reduce((a, b) => a + b.price * b.qty, 0);
+/* Promotional discount amount for an order, given the active discount config.
+   Percentage is applied to the items subtotal and rounded. */
+const discountAmt = (o, disc) => (disc && disc.on && disc.percent > 0) ? Math.round(total(o) * (disc.percent / 100)) : 0;
 // full amount the customer pays: items + delivery fee + sales tax
-const grand = (o) => total(o) + (o.fee || 0) + (o.tax || 0);
+const grand = (o) => total(o) + (o.fee || 0) + (o.tax || 0) - (o.discAmt || 0);
 
 const SEED_USERS = [
   { id: "u1", name: "Shahid Ali", username: "admin", pin: "1111", role: "admin", branch: "all", active: true, salary: 0, advances: [] },
@@ -436,6 +459,24 @@ const SEED_USERS = [
   return { ...u, joined, payments };
 });
 const advTotal = (u) => (u.advances || []).reduce((a, b) => a + b.amount, 0);
+/* Payroll runs on a 10th-to-10th cycle, not the calendar month. The "current"
+   pay cycle is: from the 10th of this period up to (but not including) the 10th
+   of next period. An advance taken on, say, the 7th counts in the cycle that
+   ends on the 10th; one taken on the 12th rolls into the next cycle.
+   PAYROLL_CYCLE_START is the day of month the cycle begins (10). */
+const PAYROLL_CYCLE_START = 10;
+const payCycleBounds = (ref) => {
+  const d = new Date(ref);
+  const y = d.getFullYear(), m = d.getMonth(), day = d.getDate();
+  // If we're on/after the 10th, the cycle started this month on the 10th;
+  // otherwise it started on the 10th of last month.
+  let startY = y, startM = m;
+  if (day < PAYROLL_CYCLE_START) { startM = m - 1; if (startM < 0) { startM = 11; startY = y - 1; } }
+  const start = new Date(startY, startM, PAYROLL_CYCLE_START, 0, 0, 0, 0).getTime();
+  const end = new Date(startY, startM + 1, PAYROLL_CYCLE_START, 0, 0, 0, 0).getTime();
+  return { start, end };
+};
+const inThisPayCycle = (ts) => { const { start, end } = payCycleBounds(now()); return ts >= start && ts < end; };
 const paidMonths = (u) => new Set((u.payments || []).map((p) => p.month));
 const salaryPaidTotal = (u) => (u.payments || []).reduce((a, b) => a + b.amount, 0);
 
@@ -582,6 +623,7 @@ export default function App() {
      the dummy purchases/inventory sat in memory and the meta-write effect pushed
      them back to Firestore after every delete. */
   const [users, setUsers] = useState(FIREBASE_READY ? [] : SEED_USERS);
+  const [usersReady, setUsersReady] = useState(!FIREBASE_READY);   // true once the users list has loaded from Firestore
   const [orders, setOrders] = useState(FIREBASE_READY ? [] : [...HISTORY, ...seed]);
   const [inventory, setInventory] = useState(FIREBASE_READY ? [] : SEED_INVENTORY);
   const [purchases, setPurchases] = useState(FIREBASE_READY ? [] : SEED_PURCHASES);
@@ -589,6 +631,10 @@ export default function App() {
   const [menu, setMenu] = useState(SEED_MENU);   // menu always seeds (77 items); DB overrides if newer
   const [branchOpen, setBranchOpen] = useState({ g91: true, i8: true });
   const [branchHidden, setBranchHidden] = useState({ g91: false, i8: false });
+  /* Global promotional discount shown on every bill. `on` toggles it; `percent`
+     is how much off the items subtotal (0–100). Admin controls both. Stored in
+     meta so all devices share the same live setting. */
+  const [discount, setDiscount] = useState({ on: false, percent: 10, label: "Special Discount" });
   const [hours, setHours] = useState({ g91: { ...DEFAULT_HOURS }, i8: { ...DEFAULT_HOURS } });
   /* Once the owner runs the one-time "Go Live" reset, this becomes true and the
      reset panel disappears for good (it's saved in the database, so it stays
@@ -599,6 +645,7 @@ export default function App() {
   const [tick, setTick] = useState(0);
   const pulse = useRef({});
   const qref = useRef(QC);
+  const ordersLoadedRef = useRef(false);   // becomes true after the first non-cached (server) orders snapshot
   const rref = useRef(1);
   const [online, setOnline] = useState(!FIREBASE_READY); // "synced" once first Firestore read lands
 
@@ -708,7 +755,15 @@ export default function App() {
        immediately, with no refresh. */
     authReady.then(() => {
       if (cancelled) return;
-    const unsubOrders = onSnapshot(collection(db, "orders"), (snap) => {
+    const unsubOrders = onSnapshot(collection(db, "orders"), { includeMetadataChanges: true }, (snap) => {
+      /* Firestore serves a cached snapshot first (instant but possibly stale —
+         this caused the brief flash of old numbers like "73 dishes" on load),
+         then the fresh server snapshot. On the very FIRST delivery we skip the
+         cached one and wait for real server data, so the dashboard shows the
+         correct figures from the start instead of old cached ones. After that,
+         cached updates are fine (they keep the UI responsive offline). */
+      if (snap.metadata.fromCache && !ordersLoadedRef.current) return;
+      ordersLoadedRef.current = true;
       const list = snap.docs.map((d) => d.data());
       setOrders(list);
       /* Keep the local counter at least as high as the biggest order number we
@@ -724,12 +779,16 @@ export default function App() {
        after being created because another device's stale write landed after). */
     const unsubUsers = onSnapshot(collection(db, "users"), (snap) => {
       setUsers(snap.docs.map((d) => d.data()));
+      setUsersReady(true);
     }, (e) => { console.error("Firestore users listen failed", e); });
-    const unsubNotifs = onSnapshot(query(collection(db, "notifs"), limit(80)), (snap) => {
-      /* Sort newest-first on the client instead of with orderBy() in the query.
-         An orderBy on a field some old docs might be missing can make the whole
-         query return nothing, which is why the bell showed no notifications. */
-      const list = snap.docs.map((d) => d.data()).sort((a, b) => (b.time || 0) - (a.time || 0)).slice(0, 60);
+    const unsubNotifs = onSnapshot(query(collection(db, "notifs"), orderBy("time", "desc"), limit(60)), (snap) => {
+      /* Order newest-first in the query itself and cap at 60. Without orderBy,
+         a plain limit(80) returns an arbitrary 80 docs — usually the OLDEST —
+         so once there were more than 80 notifications the newest ones fell
+         outside the window and never reached the bell (old notifs showed, new
+         ones didn't). Every notif written by pushNotif has a `time`, so ordering
+         by it is safe. */
+      const list = snap.docs.map((d) => d.data());
       setNotifs(list);
     }, (e) => { console.error("Firestore notifs listen failed", e); });
     const unsubMeta = onSnapshot(doc(db, "hunza", "meta"), { includeMetadataChanges: false }, (snap) => {
@@ -769,6 +828,7 @@ export default function App() {
         }
         if (d.branchOpen) setBranchOpen(d.branchOpen);
         if (d.branchHidden) setBranchHidden(d.branchHidden);
+        if (d.discount) setDiscount(d.discount);
         if (d.hours) setHours(d.hours);
         if (typeof d.wentLive === "boolean") setWentLive(d.wentLive);
       }
@@ -795,7 +855,7 @@ export default function App() {
        menu item and stock change made earlier. That was the "edit shows, then
        reverts on refresh" bug: each load was silently re-seeding the database. */
     if (!metaLoadedRef.current) return;
-    const current = { menu, inventory, purchases, requests, branchOpen, hours, branchHidden };
+    const current = { menu, inventory, purchases, requests, branchOpen, hours, branchHidden, discount };
     /* Compare only against the same fields we actually write. The stored
        remote snapshot (remoteMetaRef) also holds wentLive/menuVersion, so we
        must NOT compare the whole object — otherwise this effect thinks there's
@@ -805,13 +865,13 @@ export default function App() {
     const remote = remoteMetaRef.current || {};
     const remoteSubset = {
       menu: remote.menu, inventory: remote.inventory, purchases: remote.purchases,
-      requests: remote.requests, branchOpen: remote.branchOpen, hours: remote.hours, branchHidden: remote.branchHidden,
+      requests: remote.requests, branchOpen: remote.branchOpen, hours: remote.hours, branchHidden: remote.branchHidden, discount: remote.discount,
     };
     if (JSON.stringify(metaForWrite(current)) === JSON.stringify({ ...metaForWrite(remoteSubset) })) return;
     // Keep the stored snapshot in sync (preserve wentLive so we never lose it).
     remoteMetaRef.current = { ...remote, ...current };
     setDoc(doc(db, "hunza", "meta"), sanitize(metaForWrite(current)), { merge: true }).catch((e) => console.error("Firestore meta write failed", e));
-  }, [menu, inventory, purchases, requests, branchOpen, hours, branchHidden]);
+  }, [menu, inventory, purchases, requests, branchOpen, hours, branchHidden, discount]);
 
   /* On load, work out where the visitor should land:
      - `?b=<branch>&t=<table>` (or `&m=car`) → a scanned QR: open the order page
@@ -823,7 +883,9 @@ export default function App() {
       const p = new URLSearchParams(window.location.search);
       const b = p.get("b") || p.get("branch");
       if (b && BRANCHES.some((x) => x.id === b)) {
-        setPreview({ branch: b, table: p.get("t") || p.get("table") || "", kind: p.get("m") === "car" ? "car" : "dine", spot: p.get("spot") || "" });
+        const m = p.get("m");
+        const kind = m === "car" ? "car" : m === "pickup" ? "takeaway" : "dine";
+        setPreview({ branch: b, table: p.get("t") || p.get("table") || "", kind, spot: p.get("spot") || "" });
         return;
       }
       // Strip any trailing slash so "/admin" and "/admin/" both match.
@@ -895,8 +957,14 @@ export default function App() {
       else items.push({ name: ni.name, qty: ni.qty, price: ni.price, unprinted: ni.qty });
     });
     const sub = items.reduce((a, b) => a + b.price * b.qty, 0);
-    const tax = taxOf(o.branch, o.payMethod || "cod", sub + (o.fee || 0));
+    /* If this order was placed with a promotional discount, recalculate it on the
+       new (larger) subtotal so the customer keeps the same percentage off on the
+       items they added. Staff-placed orders have no discPercent, so nothing
+       changes for them. */
+    const newDisc = (o.discPercent > 0) ? Math.round(sub * (o.discPercent / 100)) : 0;
+    const tax = taxOf(o.branch, o.payMethod || "cod", sub - newDisc + (o.fee || 0));
     const patch = { items, tax };
+    if (o.discPercent > 0) patch.discAmt = newDisc;
     /* If the customer already paid online (or their online payment is pending)
        and staff add more items, the amount they paid no longer covers the bill.
        We record what was already covered (paidAmount) and flip the order back to
@@ -905,10 +973,10 @@ export default function App() {
        amount in person anyway. */
     const wasOnlinePaid = (o.payment === "paid" || o.payment === "pending") && o.payMethod === "card";
     if (wasOnlinePaid) {
-      const alreadyCovered = o.paidAmount != null ? o.paidAmount : (total(o) + (o.fee || 0) + (o.tax || 0));
+      const alreadyCovered = o.paidAmount != null ? o.paidAmount : (total(o) + (o.fee || 0) + (o.tax || 0) - (o.discAmt || 0));
       patch.paidAmount = alreadyCovered;
       patch.payment = "awaiting";
-      patch.custMsg = `Items were added to your order. Please pay the balance of ${rs((sub + (o.fee || 0) + tax) - alreadyCovered)} — tap "Pay now" on your order.`;
+      patch.custMsg = `Items were added to your order. Please pay the balance of ${rs((sub - newDisc + (o.fee || 0) + tax) - alreadyCovered)} — tap "Pay now" on your order.`;
       pushNotif({ roles: ["admin", "manager", "cashier"], branch: o.branch }, `💳 #${o.q}: items added — customer to pay balance`, "#E8A33D");
     }
     flash(id);
@@ -935,8 +1003,11 @@ export default function App() {
     if (!o) return;
     const items = (next.items || o.items).filter((i) => i.qty > 0).map((i) => ({ name: i.name, qty: i.qty, price: i.price, ...(i.unprinted ? { unprinted: i.unprinted } : {}) }));
     const sub = items.reduce((a, b) => a + b.price * b.qty, 0);
-    const tax = taxOf(o.branch, o.payMethod || "cod", sub + (o.fee || 0));
+    // Keep the same discount percentage on the edited subtotal.
+    const newDisc = (o.discPercent > 0) ? Math.round(sub * (o.discPercent / 100)) : 0;
+    const tax = taxOf(o.branch, o.payMethod || "cod", sub - newDisc + (o.fee || 0));
     const patch = { items, tax };
+    if (o.discPercent > 0) patch.discAmt = newDisc;
     if (next.table !== undefined) patch.table = next.table;
     if (next.customer !== undefined) patch.customer = next.customer;
     if (next.notes !== undefined) patch.notes = next.notes;
@@ -952,11 +1023,42 @@ export default function App() {
      admin's own browser and never reach the waiter's phone. Each notif is
      its own document for the same reason orders are: two devices pushing
      notifs seconds apart must never overwrite one another. */
+  /* Deletes old notifications so the collection never grows without bound.
+     Keeps the newest 80 and removes the rest. Throttled to at most once every
+     couple of minutes (pruneAtRef) so a burst of new orders doesn't fire many
+     overlapping deletes. Fire-and-forget — never blocks placing an order. */
+  const pruneAtRef = useRef(0);
+  const pruneNotifs = () => {
+    if (!FIREBASE_READY) return;
+    const t = now();
+    if (t - pruneAtRef.current < 120000) return; // at most once per 2 minutes
+    pruneAtRef.current = t;
+    (async () => {
+      try {
+        // Get all notifs oldest-first; if more than 80, delete the overflow.
+        const snap = await getDocs(query(collection(db, "notifs"), orderBy("time", "desc")));
+        const docs = snap.docs;
+        if (docs.length <= 80) return;
+        const toDelete = docs.slice(80); // everything older than the newest 80
+        // Batch deletes (Firestore batch max 500 ops).
+        for (let i = 0; i < toDelete.length; i += 400) {
+          const batch = writeBatch(db);
+          toDelete.slice(i, i + 400).forEach((d) => batch.delete(doc(db, "notifs", d.id)));
+          await batch.commit();
+        }
+      } catch (e) { console.warn("notif prune (background) failed, harmless", e); }
+    })();
+  };
+
   const pushNotif = (target, msg, color) => {
     const id = Math.random().toString(36).slice(2);
     const n = { id, ...target, msg, color, time: now() };
-    if (FIREBASE_READY) setDoc(doc(db, "notifs", id), sanitize(n)).catch((e) => console.error("Firestore notif write failed", e));
-    else setNotifs((p) => [n, ...p].slice(0, 60));
+    if (FIREBASE_READY) {
+      setDoc(doc(db, "notifs", id), sanitize(n)).catch((e) => console.error("Firestore notif write failed", e));
+      pruneNotifs();   // tidy up old notifications in the background
+    } else {
+      setNotifs((p) => [n, ...p].slice(0, 60));
+    }
     /* NOTE: we deliberately do NOT pop a toast here. A single new order fans out
        to several role-targeted notifications (admin, manager, cashier, the
        assigned waiter/rider). Toasting each one showed every person the whole
@@ -1093,8 +1195,9 @@ export default function App() {
     const o = orders.find((x) => x.id === id); if (!o) return;
     const f = Math.max(0, Math.round(+fee || 0));
     const sub = total(o);
-    const tax = taxOf(o.branch, o.payMethod || "cod", sub + f);
-    const newTotal = sub + f + tax;
+    const disc = o.discAmt || 0;   // preserve any discount already applied at checkout
+    const tax = taxOf(o.branch, o.payMethod || "cod", sub - disc + f);
+    const newTotal = sub - disc + f + tax;
     // If the customer chose to pay online but we deferred it (delivery fee wasn't
     // known yet), now that the fee is set they can pay — tell them so, which also
     // reveals the "Pay now" step on their tracking page.
@@ -1112,7 +1215,7 @@ export default function App() {
     const o = orders.find((x) => x.id === id); if (!o) return;
     // Record the full current total as covered, so if more items are added later
     // we again only ask for the new difference.
-    const covered = total(o) + (o.fee || 0) + (o.tax || 0);
+    const covered = total(o) + (o.fee || 0) + (o.tax || 0) - (o.discAmt || 0);
     /* Keep EVERY screenshot the customer sends, not just the latest. A customer
        may pay in two parts (e.g. the order, then a balance after an item was
        added), and staff need to see all the proofs to verify the full amount.
@@ -1147,25 +1250,35 @@ export default function App() {
     if (partial.type === "delivery") waiter = lightestRider(partial.branch);
     else if (partial.source === "qr" || partial.source === "online" || partial.source === "car") waiter = lightestWaiter(partial.branch);
 
+    /* Anonymous sign-in must be done before we write to Firestore, or the
+       security rules reject the order. We cap the wait so a slow sign-in can't
+       freeze ordering — this only ever waits on the very first order after load. */
+    if (FIREBASE_READY) {
+      try { await Promise.race([authReady, new Promise((r) => setTimeout(r, 2500))]); } catch (e) { /* proceed */ }
+    }
+
     let q;
     if (FIREBASE_READY) {
-      try {
-        q = await runTransaction(db, async (tx) => {
-          const counterRef = doc(db, "hunza", "counters");
-          const snap = await tx.get(counterRef);
-          /* The next order number must never repeat or go backwards. We take the
-             MAX of the stored counter and the highest order number we've actually
-             seen (qref, which tracks live orders), then add one. This way even if
-             the counter doc was ever reset or lost, we still move strictly forward
-             past any existing order number. */
-          const stored = snap.exists() ? (snap.data().orderSeq || 0) : 0;
-          const base = Math.max(stored, qref.current || 0);
-          const next = base + 1;
-          tx.set(counterRef, { orderSeq: next }, { merge: true });
-          return next;
-        });
-        qref.current = Math.max(qref.current || 0, q);
-      } catch (e) { console.error("Order counter transaction failed, falling back to local count", e); q = (qref.current || 0) + 1; qref.current = q; }
+      /* FAST PATH: assign the order number instantly from our local counter
+         (qref), which the live orders listener keeps at the highest number seen
+         across all devices. No transaction on the critical path = the order is
+         placed immediately, even on a slow connection.
+
+         We then bump the shared counter document in the BACKGROUND (not awaited)
+         so other devices that just loaded also move forward. Because qref already
+         reflects every order the listener has delivered, two devices ordering at
+         the exact same instant is the only way to collide — rare, and the
+         background counter write plus the listener quickly re-sync everyone. */
+      q = (qref.current || 0) + 1;
+      qref.current = q;
+      // Background counter sync — fire and forget, never blocks the order.
+      runTransaction(db, async (tx) => {
+        const counterRef = doc(db, "hunza", "counters");
+        const snap = await tx.get(counterRef);
+        const stored = snap.exists() ? (snap.data().orderSeq || 0) : 0;
+        const next = Math.max(stored, qref.current || 0);
+        tx.set(counterRef, { orderSeq: next }, { merge: true });
+      }).then((/* ok */) => {}).catch((e) => console.warn("counter sync (background) failed, harmless", e));
     } else {
       q = ++qref.current;
     }
@@ -1200,11 +1313,15 @@ export default function App() {
     }
     flash(o.id);
     const where = branchName(partial.branch);
-    if (partial.type === "delivery") toast(`Delivery #${q} → ${where} · Rider ${waiter}`, "#9B8CFF");
-    else if (partial.source === "online") toast(`Online #${q} → ${where} · ${waiter}`, "#29D3A6");
-    else if (partial.source === "car") toast(`Curbside #${q} → ${where} · ${waiter}`, "#29D3A6");
-    else if (partial.source === "qr") toast(`#${q} → ${waiter} (${where}, lightest load)`, "#29D3A6");
-    else toast(`Order #${q} → ${where} · print at counter`, "#FF6B2C");
+    /* These routing toasts ("→ waiter, print at counter") are for STAFF screens.
+       A customer placing their own order (qr / online / car) shouldn't see the
+       kitchen's internal routing — they get their own tracking page instead. So
+       only show these for staff-placed orders (waiter / counter). */
+    const staffPlaced = partial.source === "waiter" || partial.source === "counter";
+    if (staffPlaced) {
+      if (partial.type === "delivery") toast(`Delivery #${q} → ${where} · Rider ${waiter}`, "#9B8CFF");
+      else toast(`Order #${q} → ${where} · print at counter`, "#FF6B2C");
+    }
 
     /* Ring the bell for everyone who needs to act on this order:
        admin + branch manager always, and the assigned rider or waiter. */
@@ -1264,12 +1381,25 @@ export default function App() {
     }
     const p2 = { ...patch };
     // If a new PIN was typed, hash it and strip the plaintext + any old hash.
+    let clearPlainPin = false;
     if (p2.pin && p2.pin !== "----") {
       const h = await hashPin(p2.pin);
-      if (h) { p2.pinHash = h; delete p2.pin; }
+      if (h) { p2.pinHash = h; delete p2.pin; clearPlainPin = true; }
     } else { delete p2.pin; }
-    if (FIREBASE_READY) updateUserDoc(id, { ...p2, ...stamp() });
-    else setUsers((p) => p.map((u) => u.id === id ? { ...u, ...p2, ...stamp() } : u));
+    if (FIREBASE_READY) {
+      /* When a PIN changes we must also remove any leftover plain-text `pin`
+         field from the document — otherwise an old plain PIN could linger in
+         Firestore and, on some code paths, be matched instead of the new hash.
+         deleteField() removes it server-side; a local delete alone doesn't. */
+      const docPatch = { ...p2, ...stamp() };
+      if (clearPlainPin) docPatch.pin = deleteField();
+      updateUserDoc(id, docPatch);
+      // Update local state immediately so the change is reflected without waiting
+      // for the listener round-trip (and drop the local plain pin too).
+      setUsers((prev) => prev.map((u) => { if (u.id !== id) return u; const nu = { ...u, ...p2, ...stamp() }; if (clearPlainPin) delete nu.pin; return nu; }));
+    } else {
+      setUsers((prev) => prev.map((u) => { if (u.id !== id) return u; const nu = { ...u, ...p2, ...stamp() }; if (clearPlainPin) delete nu.pin; return nu; }));
+    }
     toast(`Staff updated · ${patch.name || ""}`, "#5A9CFF");
     return true;
   };
@@ -1312,6 +1442,83 @@ export default function App() {
     setPurchases((p) => [{ id: "pu" + now() + Math.random().toString(36).slice(2, 6), branch, item: name.trim(), unit: unit || "units", qty, cost: cost || 0, by: by || (session ? session.name : "Staff"), date: date || now() }, ...p]);
     toast(`Stock in: +${qty} ${unit || "units"} ${name.trim()}${cost ? " · " + rs(cost) : ""} (${branchName(branch)})`, "#29D3A6");
   };
+  /* Record a whole-day sale total for a day the system wasn't used (e.g. the app
+     was down, or orders were taken on paper). Creates one paid "manual" order on
+     that date so it flows into all sales/reports exactly like a normal sale, but
+     is clearly tagged (source: "manual") and carries no menu items. */
+  const addManualSale = (branch, amount, dateStr) => {
+    const amt = Math.round(+amount || 0);
+    if (!amt || amt <= 0) return false;
+    const ts = dateStr ? new Date(dateStr + "T12:00:00+05:00").getTime() : now();
+    const uid = "m" + now() + Math.random().toString(36).slice(2, 7);
+    const q = (qref.current || 0) + 1; qref.current = q;
+    const o = {
+      id: uid, q, status: "completed", payment: "paid", type: "manual", source: "manual",
+      branch, customer: "Manual day-sale", waiter: session ? session.name : "Admin",
+      items: [{ name: "Day total (manual entry)", qty: 1, price: amt }],
+      fee: 0, tax: 0, createdAt: ts,
+    };
+    if (FIREBASE_READY) setDoc(doc(db, "orders", o.id), sanitize(o)).catch((e) => console.error("manual sale write failed", e));
+    setOrders((p) => [...p, o]);
+    toast(`Manual sale added · ${rs(amt)} (${branchName(branch)})`, "#29D3A6");
+    return true;
+  };
+  /* Admin corrects the cost of a stock item. We record a zero-quantity purchase
+     carrying the new per-unit cost and a flag, so lastCost() (which reads the
+     most recent purchase) picks it up immediately — without adding phantom
+     stock. Used by the inventory edit form's "Cost per unit" field. */
+  /* Delete a single stock-purchase entry (e.g. a mistake). Also subtracts its
+     quantity back out of the item's current stock so the running total stays
+     correct. Admin only. */
+  const deletePurchase = (id) => {
+    const p = (purchases || []).find((x) => x.id === id);
+    if (!p) return;
+    if (!p.costEdit) {
+      // roll the quantity back out of inventory
+      setInventory((inv) => inv.map((it) => (it.branch === p.branch && it.name.toLowerCase() === p.item.toLowerCase()) ? { ...it, stock: +Math.max(0, it.stock - (p.qty || 0)).toFixed(1), ...stamp() } : it));
+    }
+    setPurchases((prev) => prev.filter((x) => x.id !== id));
+    toast(`Stock entry removed · ${p.qty} ${p.unit} ${p.item}`, "#FF5470");
+  };
+  /* Edit a single stock-purchase entry (qty / cost / date). Adjusts the item's
+     current stock by the difference in quantity so the running total stays
+     correct. Admin only. */
+  const editPurchase = (id, { qty, cost, dateStr }) => {
+    const p = (purchases || []).find((x) => x.id === id);
+    if (!p) return false;
+    const newQty = Math.max(0, +qty || 0);
+    const newCost = Math.max(0, Math.round(+cost || 0));
+    const newDate = dateStr ? new Date(dateStr + "T12:00:00+05:00").getTime() : p.date;
+    const qtyDiff = newQty - (p.qty || 0);
+    // shift the item's current stock by the change in quantity
+    if (qtyDiff !== 0 && !p.costEdit) {
+      setInventory((inv) => inv.map((it) => (it.branch === p.branch && it.name.toLowerCase() === p.item.toLowerCase()) ? { ...it, stock: +Math.max(0, it.stock + qtyDiff).toFixed(1), ...stamp() } : it));
+    }
+    setPurchases((prev) => prev.map((x) => x.id === id ? { ...x, qty: newQty, cost: newCost, date: newDate } : x));
+    toast(`Entry updated · ${newQty} ${p.unit} ${p.item}`, "#5A9CFF");
+    return true;
+  };
+  const setItemCost = (branch, name, unit, stock, costPerUnit) => {
+    const cpu = Math.max(0, Math.round(+costPerUnit || 0));
+    // Store as cost for 1 unit so cost/qty = cpu in lastCost().
+    const rec = { id: "pc" + now() + Math.random().toString(36).slice(2, 6), branch, item: name.trim(), unit: unit || "units", qty: 1, cost: cpu, by: session ? session.name : "Admin", date: now(), costEdit: true };
+    setPurchases((p) => [rec, ...p]);
+    toast(`Cost updated · ${name.trim()} = ${rs(cpu)}/${unit || "unit"}`, "#5A9CFF");
+  };
+  /* Edit an existing manual day-sale (amount / date / branch). Only touches
+     orders tagged source:"manual" so it can never alter a real customer order. */
+  const editManualSale = (id, { amount, dateStr, branch }) => {
+    const o = orders.find((x) => x.id === id);
+    if (!o || o.source !== "manual") return false;
+    const amt = Math.round(+amount || 0);
+    if (!amt || amt <= 0) return false;
+    const ts = dateStr ? new Date(dateStr + "T12:00:00+05:00").getTime() : o.createdAt;
+    const patch = { items: [{ name: "Day total (manual entry)", qty: 1, price: amt }], createdAt: ts, branch: branch || o.branch };
+    if (FIREBASE_READY) updateOrderDoc(id, patch);
+    else setOrders((p) => p.map((x) => x.id === id ? { ...x, ...patch } : x));
+    toast(`Manual sale updated · ${rs(amt)}`, "#5A9CFF");
+    return true;
+  };
   const addRequest = (req) => { const id = "r" + (++rref.current); setRequests((p) => [{ id, status: "pending", createdAt: now(), ...req }, ...p]); toast(`Stock request → admin: ${req.qty} ${req.unit} ${req.item}`, "#FFB22C"); };
   const fulfillRequest = (id) => { const r = requests.find((x) => x.id === id); if (!r || r.status !== "pending") return; restock(r.branch, r.item, r.unit, r.qty); setRequests((p) => p.map((x) => x.id === id ? { ...x, status: "fulfilled" } : x)); toast(`Restocked: +${r.qty} ${r.unit} ${r.item} (${branchName(r.branch)})`, "#29D3A6"); };
   const rejectRequest = (id) => setRequests((p) => p.map((x) => x.id === id ? { ...x, status: "rejected" } : x));
@@ -1344,7 +1551,7 @@ export default function App() {
   const ctx = { orders, queue, users, inventory, requests, menu, branchWaiters, lightestWaiter, branchRiders, lightestRider, activeCount, doneCountToday, myName: session ? session.name : "Staff",
     setStatus, markServed, markPreparing, markReady, riderStep, notifs, cancel, togglePriority, setDeliveryFee, attachPayment, setPaid, setUnpaid, addOrder, addItemsToOrder, clearUnprinted, editOrder, addUser, toggleUser, deleteUser,
     setSalary, addAdvance, paySalary, unpaySalary, addStock, restock, buyStock, purchases, addRequest, fulfillRequest, rejectRequest,
-    addMenuItem, toggleMenuItem, toggleMenuBranch, deleteMenuItem, updateMenuItem, updateUser, updateInventory, deleteInventory, branchOpen, toggleBranch, hours, setHours, branchIsOpen, branchHidden, toggleBranchHidden, branchIsHidden,
+    addMenuItem, toggleMenuItem, toggleMenuBranch, deleteMenuItem, updateMenuItem, updateUser, updateInventory, deleteInventory, branchOpen, toggleBranch, hours, setHours, branchIsOpen, branchHidden, toggleBranchHidden, branchIsHidden, discount, setDiscount, addManualSale, editManualSale, setItemCost, deletePurchase, editPurchase,
     pulse: pulse.current, toast, goLiveReset, wentLive };
 
   /* Keep the address bar in step with the screen, so a staff member who opened
@@ -1436,7 +1643,7 @@ export default function App() {
         ) : page === "order"
           ? <OrderFlow ctx={ctx} dark={dark} setDark={setDark} onHome={() => setPage("home")} onStaff={() => setPage("staff")} />
           : page === "staff"
-            ? <Login onLogin={setSession} dark={dark} setDark={setDark} users={users} onHome={() => setPage("home")} onOrder={() => setPage("order")} />
+            ? <Login onLogin={setSession} dark={dark} setDark={setDark} users={users} usersReady={usersReady} onHome={() => setPage("home")} onOrder={() => setPage("order")} />
             : <HomePage menu={menu} dark={dark} setDark={setDark} branchOpen={branchOpen} hours={hours} branchIsOpen={branchIsOpen} branchIsHidden={branchIsHidden} onOrder={() => setPage("order")} onStaff={() => setPage("staff")} />}
         <Toasts toasts={toasts} />
       </div>
@@ -1552,7 +1759,7 @@ function HomePage({ menu, dark, setDark, branchOpen, hours, branchIsOpen, branch
 
       <section className="hz-hsec">
         <div className="hz-hsec-h"><div><span className="hz-eyebrow">Find us</span><h2>Our branches</h2></div></div>
-        <div className="hz-hbranches">{BRANCHES.filter((b) => !(branchIsHidden && branchIsHidden(b.id))).map((b) => { const open = branchIsOpen ? branchIsOpen(b.id) : (branchOpen?.[b.id] !== false); const h = hours?.[b.id] || { open: 12, close: 24 }; return (
+        <div className="hz-hbranches">{PUBLIC_BRANCHES.filter((b) => !(branchIsHidden && branchIsHidden(b.id))).map((b) => { const open = branchIsOpen ? branchIsOpen(b.id) : (branchOpen?.[b.id] !== false); const h = hours?.[b.id] || { open: 12, close: 24 }; return (
           <div className={"hz-hbranch" + (open ? "" : " closed")} key={b.id}>
             <div className="hz-hbranch-top"><span className="hz-branch-ic"><Building2 size={20} /></span><span className={open ? "hz-openpill" : "hz-closedpill"}>{open ? "Open now" : "Closed"}</span></div>
             <b>De-Hunza Sizzle · {b.name}</b>
@@ -1574,7 +1781,7 @@ function HomePage({ menu, dark, setDark, branchOpen, hours, branchIsOpen, branch
         </div>
 
         <div className="hz-foot-branches">
-          {BRANCHES.map((b) => (
+          {PUBLIC_BRANCHES.map((b) => (
             <a className="hz-foot-loc" href={b.map} target="_blank" rel="noreferrer" key={b.id}>
               <span className="hz-foot-loc-ic"><MapPin size={15} /></span>
               <span className="hz-foot-loc-txt">
@@ -1602,7 +1809,7 @@ function HomePage({ menu, dark, setDark, branchOpen, hours, branchIsOpen, branch
 /* Staff sign-in screen. Reached only via `?staff=1`, `#staff`, or the hidden
    5-tap logo shortcut — it is never linked from the customer-facing pages.
    Kitchen staff are payroll-only records, so they are rejected here. */
-function Login({ onLogin, dark, setDark, users, onHome, onOrder }) {
+function Login({ onLogin, dark, setDark, users, usersReady, onHome, onOrder }) {
   const [u, setU] = useState(""); const [p, setP] = useState(""); const [err, setErr] = useState("");
   const [tries, setTries] = useState(0); const [lockUntil, setLockUntil] = useState(0);
   /* Brute-force protection: a 4-digit PIN can otherwise be guessed in seconds.
@@ -1611,6 +1818,11 @@ function Login({ onLogin, dark, setDark, users, onHome, onOrder }) {
      server, because anything in the browser can be bypassed. */
   const signIn = async () => {
     if (lockUntil > now()) { setErr(`Too many attempts. Try again in ${Math.ceil((lockUntil - now()) / 1000)}s.`); return; }
+    /* Accounts load from Firestore a moment after the page opens. If someone
+       types their PIN before that finishes, the users list is still empty and
+       the login would wrongly say "wrong PIN" (which is why a refresh fixed it).
+       Wait for the accounts to be ready first. */
+    if (!usersReady || users.length === 0) { setErr("Connecting… please wait a moment and try again."); return; }
     // Find by username first, then verify the PIN with a hash-aware compare.
     const byName = users.filter((x) => x.username.toLowerCase() === u.trim().toLowerCase() && x.active);
     let f = null;
@@ -1649,7 +1861,7 @@ function Login({ onLogin, dark, setDark, users, onHome, onOrder }) {
           <label><span><User size={12} /> Username</span><input value={u} onChange={(e) => { setU(e.target.value); setErr(""); }} placeholder="e.g. bilal" /></label>
           <label><span><KeyRound size={12} /> PIN</span><input type="password" value={p} onChange={(e) => { setP(e.target.value); setErr(""); }} placeholder="••••" /></label>
           {err && <div className="hz-err"><CircleAlert size={13} />{err}</div>}
-          <button className="hz-cta" disabled={!u || !p || lockUntil > now()} onClick={signIn}>{lockUntil > now() ? "Locked" : "Sign in"}<ArrowRight size={15} /></button>
+          <button className="hz-cta" disabled={!u || !p || lockUntil > now() || !usersReady} onClick={signIn}>{lockUntil > now() ? "Locked" : !usersReady ? "Connecting…" : "Sign in"}<ArrowRight size={15} /></button>
           {DEMO_MODE && <div className="hz-demohint"><b>Demo accounts (tap to fill)</b>
             <div className="hz-demolist">
               {users.filter((x) => x.active && !NO_LOGIN_ROLES.includes(x.role)).map((x) => (
@@ -1677,6 +1889,53 @@ function typeMeta(o) {
   if (o.type === "takeaway") return { icon: ShoppingBag, label: "Pickup" };
   if (o.type === "delivery") return { icon: Truck, label: o.address ? o.address.split(",")[0] : "Delivery" };
   return { icon: Store, label: `Table ${o.table}` };
+}
+/* A big, bold badge for the order card header that highlights the ONE piece of
+   info staff need at a glance for each order type: the table for dine-in, the
+   car/spot for curbside, "Takeaway"/"Delivery" for the rest. */
+/* For the table view's single "next stage" button: given an order, returns the
+   label + action for the NEXT step, matching the same flow as StageIcons.
+   Returns null when the order is already completed. Mirrors StageIcons exactly
+   so both views drive the same state transitions. */
+function nextStageAction(o, ctx) {
+  const del = o.type === "delivery";
+  if (o.status === "completed") return null;
+  if (del) {
+    // delivery: new → preparing → ready → pickedup → onway → reached → delivered
+    const stage = o.status === "new" ? "new" : (o.deliveryStage || (o.status === "preparing" ? "preparing" : o.status === "ready" ? "ready" : "new"));
+    if (o.status === "new") return { label: "Accept", sub: "Start preparing", action: () => ctx.markPreparing(o.id) };
+    if (o.status === "preparing") return { label: "Mark Ready", sub: "Ready for rider", action: () => ctx.markReady(o.id) };
+    // status is "ready" (or beyond) — walk the rider sub-stages
+    const order = ["ready", "pickedup", "onway", "reached", "delivered"];
+    const cur = o.deliveryStage && order.indexOf(o.deliveryStage) >= 0 ? o.deliveryStage : "ready";
+    const idx = order.indexOf(cur);
+    const nextMap = {
+      ready: { label: "Picked up", sub: "Rider took it", action: () => ctx.riderStep(o.id, "pickedup") },
+      pickedup: { label: "On the way", sub: "Rider en route", action: () => ctx.riderStep(o.id, "onway") },
+      onway: { label: "Reached", sub: "At location", action: () => ctx.riderStep(o.id, "reached") },
+      reached: { label: "Delivered", sub: "Complete", action: () => ctx.riderStep(o.id, "delivered") },
+    };
+    return nextMap[order[idx]] || null;
+  }
+  // non-delivery: new → preparing → ready → done(served)
+  if (o.status === "new") return { label: "Accept", sub: "Start preparing", action: () => ctx.markPreparing(o.id) };
+  if (o.status === "preparing") return { label: "Mark Ready", sub: READY_LABEL[o.type] || "Ready", action: () => ctx.markReady(o.id) };
+  if (o.status === "ready") {
+    const doneLabel = o.type === "carhop" ? "Hand to car" : o.type === "takeaway" ? "Hand over" : "Serve to table";
+    return { label: doneLabel, sub: "Complete order", action: () => ctx.markServed(o.id) };
+  }
+  return null;
+}
+
+function OrderBadge({ o }) {
+  let icon, text;
+  if (o.type === "dinein") { icon = Store; text = o.table ? `Table ${o.table}` : "Dine-in"; }
+  else if (o.type === "carhop") { icon = Car; text = `Car ${o.vehicle || ""}${o.spot ? " · " + o.spot : ""}`.trim(); }
+  else if (o.type === "takeaway") { icon = ShoppingBag; text = "Takeaway"; }
+  else if (o.type === "delivery") { icon = Truck; text = "Delivery"; }
+  else { icon = Store; text = "Order"; }
+  const Icon = icon;
+  return <span className={"hz-tablebadge type-" + o.type}><Icon size={14} />{text}</span>;
 }
 const flashing = (ctx, id) => now() - (ctx.pulse[id] || 0) < 1100;
 function Badge({ s, sm }) { const m = STAGE[s]; return <span className={"hz-badge" + (sm ? " sm" : "")} style={{ color: m.color, background: m.color + "1e" }}>{m.k}</span>; }
@@ -1837,7 +2096,7 @@ function MyDay({ ctx, me }) {
   const todayH = mine.filter((o) => isToday(o.createdAt));
   const ydayH = mine.filter((o) => isYesterday(o.createdAt)).length;
   const active = mine.filter((o) => ACTIVE(o.status)).length;
-  const todaySales = todayH.reduce((a, b) => a + grand(b), 0);
+  const todaySales = todayH.filter((o) => o.payment === "paid").reduce((a, b) => a + grand(b), 0);
   const cells = [["Today orders", todayH.length, "#FF6B2C"], ["Active now", active, "#FFB22C"], ["Today sales", rs(todaySales), "#29D3A6"], ["Yesterday", ydayH, "#9B8CFF"]];
   return <div className="hz-myday">{cells.map(([l, v, c]) => <div className="hz-md" key={l}><b style={{ color: c }}>{v}</b><span>{l}</span></div>)}</div>;
 }
@@ -2011,8 +2270,9 @@ function TakeOrder({ ctx, me, branch, onDone }) {
           vehicle: mode === "carhop" ? (vehicle || "—") : undefined,
           spot: mode === "carhop" ? (spot || "—") : undefined,
           phone: mode === "takeaway" ? (phone.trim() || undefined) : undefined,
-          notes, items: items.map((i) => ({ name: i.name, qty: i.qty, price: i.price })) }).catch((e) => console.error("Order submit failed", e));
-        onDone();
+          notes, items: items.map((i) => ({ name: i.name, qty: i.qty, price: i.price })) })
+          .then(() => onDone())
+          .catch((e) => { console.error("Order submit failed", e); });
       }}>Submit order<ArrowRight size={15} /></button>
     </div>
   );
@@ -2125,7 +2385,7 @@ function MyOrders({ ctx, onOpen, onBack }) {
       {list.length === 0 && <Empty icon={ClipboardList} text="No past orders on this device yet." />}
       <div className="hz-stack">{list.map((o) => { const T = typeMeta(o); return (
         <button key={o.id} className="hz-myorder" onClick={() => onOpen(o)}>
-          <div className="hz-mhead"><span className="hz-tq"><Hash size={12} />{o.q}</span><Badge s={o.status} sm /><span className="hz-daysep-n" style={{ marginLeft: "auto" }}>{dayLabel(o.createdAt)} · {clock(o.createdAt)}</span></div>
+          <div className="hz-mhead"><span className="hz-tq"><Hash size={12} />{o.q}</span><OrderBadge o={o} /><Badge s={o.status} sm /><span className="hz-daysep-n" style={{ marginLeft: "auto" }}>{dayLabel(o.createdAt)} · {clock(o.createdAt)}</span></div>
           <div className="hz-mmeta"><span><T.icon size={12} />{T.label}</span><span><Store size={12} />{branchName(o.branch)}</span></div>
           <div className="hz-mitems">{o.items.map((i) => `${i.qty}× ${i.name}`).join(" · ")}</div>
           <div className="hz-mfoot"><b>{rs(grand(o))}</b>{o.status !== "completed" && <span className="hz-eta">Tap to track <ArrowRight size={12} /></span>}</div>
@@ -2260,6 +2520,7 @@ function Track({ o, ctx, onNew }) {
           ))}</div>
           <div className="hz-track-sums">
             <div className="hz-track-sumrow"><span>Subtotal</span><span>{rs(total(o))}</span></div>
+            {o.discAmt > 0 && <div className="hz-track-sumrow disc"><span>{o.discLabel || "Discount"} ({o.discPercent}% off)</span><span>− {rs(o.discAmt)}</span></div>}
             {o.fee > 0 && <div className="hz-track-sumrow"><span>Delivery fee</span><span>{rs(o.fee)}</span></div>}
             {o.tax > 0 && <div className="hz-track-sumrow"><span>Tax{o.taxRate ? ` (${(o.taxRate * 100).toFixed(0)}%)` : ""}</span><span>{rs(o.tax)}</span></div>}
             <div className="hz-track-sumrow total"><span>Total</span><span>{rs(grand(o))}</span></div>
@@ -2291,9 +2552,9 @@ const ORDER_MODES = [
    the branch and pre-sets the table (dine-in) or car mode (curbside). */
 function OrderFlow({ ctx, dark, setDark, onHome, onStaff, entry }) {
   const qrEntry = !!entry;
-  const entryKind = entry?.kind === "car" ? "car" : "dine";
+  const entryKind = entry?.kind === "car" ? "car" : entry?.kind === "takeaway" ? "takeaway" : "dine";
   const dine = qrEntry && entryKind === "dine";
-  const [mode, setMode] = useState(qrEntry ? (entryKind === "car" ? "car" : "dine") : "online"); // online (delivery) | pickup | car | dine
+  const [mode, setMode] = useState(qrEntry ? (entryKind === "car" ? "car" : entryKind === "takeaway" ? "pickup" : "dine") : "online"); // online (delivery) | pickup | car | dine
   const [branch, setBranch] = useState(qrEntry ? entry.branch : (ctx.branchOpen.g91 !== false ? "g91" : "i8"));
   const [step, setStep] = useState("menu");           // menu | checkout | track | history
   const [cart, setCart] = useState({});
@@ -2372,7 +2633,7 @@ function OrderFlow({ ctx, dark, setDark, onHome, onStaff, entry }) {
         {!qrEntry && setupOpen && (
           <div className="hz-setup">
             <div className="hz-setup-row"><span className="hz-setup-l">Branch</span>
-              <div className="hz-segt sm" style={{ margin: 0, flex: 1 }}>{BRANCHES.filter((b) => !ctx.branchIsHidden(b.id)).map((b) => { const op = ctx.branchIsOpen(b.id); return <button key={b.id} className={branch === b.id ? "on" : ""} disabled={!op} onClick={() => setBranch(b.id)}>{b.name}{!op ? " (closed)" : ""}</button>; })}</div>
+              <div className="hz-segt sm" style={{ margin: 0, flex: 1 }}>{PUBLIC_BRANCHES.filter((b) => !ctx.branchIsHidden(b.id)).map((b) => { const op = ctx.branchIsOpen(b.id); return <button key={b.id} className={branch === b.id ? "on" : ""} disabled={!op} onClick={() => setBranch(b.id)}>{b.name}{!op ? " (closed)" : ""}</button>; })}</div>
             </div>
             {mode === "car" && <div className="hz-branchnote"><Car size={12} />Curbside<InfoTip label="About curbside orders">We'll ask for your vehicle number and parking spot at checkout, so the team can bring your order straight to your car.</InfoTip></div>}
           </div>
@@ -2407,9 +2668,11 @@ function OrderCheckout({ ctx, mode, branch, table, spotPrefill, items, sum, add,
   // Delivery is not charged a fixed fee anymore — the rider works it out by
   // location, so it isn't part of the bill the customer sees here.
   const fee = 0;
+  const disc = ctx.discount;
+  const discVal = (disc && disc.on && disc.percent > 0) ? Math.round(sum * (disc.percent / 100)) : 0;
   const tRate = taxRate(branch, pay);
-  const tax = taxOf(branch, pay, sum + fee);
-  const payable = sum + fee + tax;
+  const tax = taxOf(branch, pay, sum - discVal + fee);
+  const payable = sum - discVal + fee + tax;
   /* Shrink the payment screenshot before it's stored on the order. Phone
      screenshots are 1–5 MB of base64 — big enough to make the Firestore write
      slow or fail (which left the order showing on the customer's phone but never
@@ -2451,7 +2714,7 @@ function OrderCheckout({ ctx, mode, branch, table, spotPrefill, items, sum, add,
     const deferPay = delivery && pay === "card";
     if (pay === "card" && !deferPay && !proof) { setErr("Please attach a screenshot of your payment to confirm the order."); return; }
     const upProof = (pay === "card" && !deferPay) ? proof : undefined;
-    const money = { fee, tax, taxRate: tRate, payMethod: pay, payProof: upProof, payProofs: upProof ? [{ img: upProof, at: now(), amount: payable }] : undefined };
+    const money = { fee, tax, taxRate: tRate, payMethod: pay, discPercent: discVal > 0 ? disc.percent : 0, discAmt: discVal, discLabel: discVal > 0 ? (disc.label || "Discount") : undefined, payProof: upProof, payProofs: upProof ? [{ img: upProof, at: now(), amount: payable }] : undefined };
     let partial;
     // Online/card payment isn't actually verified here (no payment gateway is
     // wired up) — it only means "customer claims to have paid online", so it
@@ -2494,6 +2757,7 @@ function OrderCheckout({ ctx, mode, branch, table, spotPrefill, items, sum, add,
         ))}
         {items.length === 0 && <div className="hz-cosum-empty">Your cart is empty. <button className="hz-linkbtn" onClick={onBack}>← Back to menu</button></div>}
         <div className="hz-cosum-line"><span>Subtotal</span><b>{rs(sum)}</b></div>
+        {discVal > 0 && <div className="hz-cosum-line disc"><span>{disc.label || "Discount"} ({disc.percent}% off)</span><b>− {rs(discVal)}</b></div>}
         {tax > 0 && <div className="hz-cosum-line"><span>Sales tax ({Math.round(tRate * 100)}%)</span><b>{rs(tax)}</b></div>}
         <div className="hz-cosum-t"><span>Total</span><b>{rs(payable)}</b></div>
       </div>
@@ -2583,27 +2847,34 @@ function Dashboard({ ctx, branch, isAdmin }) {
   const orders = ctx.orders.filter(inB);
   const purchases = (ctx.purchases || []).filter((p) => branch === "all" || p.branch === branch);
   const good = (o) => o.status !== "cancelled";
-  const sales = (pred) => orders.filter((o) => good(o) && pred(o.createdAt)).reduce((a, b) => a + grand(b), 0);
+  /* Sales figures count only money actually received — an order counts toward
+     sales once staff mark it "paid" (the Paid/cash-received or verify-online
+     action). Orders still unpaid, awaiting payment, or with an unverified online
+     payment (pending) are NOT counted as sales yet, so the day's sales reflect
+     real cash in hand, not just orders taken. Order COUNTS still include every
+     non-cancelled order, so you can see how many came in vs how much is paid. */
+  const paid = (o) => good(o) && o.payment === "paid";
+  const sales = (pred) => orders.filter((o) => paid(o) && pred(o.createdAt)).reduce((a, b) => a + grand(b), 0);
   const cnt = (pred) => orders.filter((o) => good(o) && pred(o.createdAt)).length;
   const spend = (pred) => purchases.filter((p) => pred(p.date)).reduce((a, b) => a + b.cost, 0);
 
   const monthSales = sales(isThisMonth), monthSpend = spend(isThisMonth);
   const days = Array.from({ length: 7 }, (_, i) => dayStart(now()) - (6 - i) * DAY);
-  const series = days.map((d) => ({ d, val: orders.filter((o) => good(o) && o.createdAt >= d && o.createdAt < d + DAY).reduce((a, b) => a + grand(b), 0) }));
+  const series = days.map((d) => ({ d, val: orders.filter((o) => paid(o) && o.createdAt >= d && o.createdAt < d + DAY).reduce((a, b) => a + grand(b), 0) }));
   const maxS = Math.max(1, ...series.map((s) => s.val));
 
   const staff = ctx.users.filter((u) => (u.role === "waiter" || u.role === "rider") && (branch === "all" || u.branch === branch) && u.active);
   const handled = (name, pred) => orders.filter((o) => o.waiter === name && good(o) && pred(o.createdAt));
 
   const recentBuys = purchases.slice().sort((a, b) => b.date - a.date).slice(0, 6);
-  const taxMonth = orders.filter((o) => good(o) && isThisMonth(o.createdAt)).reduce((a, b) => a + (b.tax || 0), 0);
-  const taxToday = orders.filter((o) => good(o) && isToday(o.createdAt)).reduce((a, b) => a + (b.tax || 0), 0);
+  const taxMonth = orders.filter((o) => paid(o) && isThisMonth(o.createdAt)).reduce((a, b) => a + (b.tax || 0), 0);
+  const taxToday = orders.filter((o) => paid(o) && isToday(o.createdAt)).reduce((a, b) => a + (b.tax || 0), 0);
   // Salary actually paid out this month (from each staff member's payment log)
   // plus advances given this month — so the dashboard can show a TRUE profit
   // after wages, not just sales minus stock.
   const allStaff = ctx.users.filter((u) => u.role !== "admin" && (branch === "all" || u.branch === branch));
   const salaryPaidMonth = allStaff.reduce((a, u) => a + (u.payments || []).filter((p) => p.month === monthKey(now())).reduce((x, p) => x + p.amount, 0), 0);
-  const advMonth = allStaff.reduce((a, u) => a + (u.advances || []).filter((ad) => isThisMonth(ad.date)).reduce((x, ad) => x + ad.amount, 0), 0);
+  const advMonth = allStaff.reduce((a, u) => a + (u.advances || []).filter((ad) => inThisPayCycle(ad.date)).reduce((x, ad) => x + ad.amount, 0), 0);
   const finalProfit = monthSales - monthSpend - salaryPaidMonth - advMonth;
   const branchList = branch === "all" ? BRANCHES.map((b) => b.id) : [branch];
 
@@ -2671,7 +2942,7 @@ function Dashboard({ ctx, branch, isAdmin }) {
         <div className="hz-card-h"><h3>Staff activity — today &amp; yesterday</h3><span className="hz-card-sub">riders &amp; waiters</span></div>
         <div className="hz-staffact-head"><span>Staff</span><span>Today</span>{isAdmin && <span>Today sales</span>}<span>Yesterday</span></div>
         {staff.length === 0 && <Empty text="No staff in scope." />}
-        {staff.map((u) => { const tH = handled(u.name, isToday), yH = handled(u.name, isYesterday); const tSales = tH.reduce((a, b) => a + grand(b), 0);
+        {staff.map((u) => { const tH = handled(u.name, isToday), yH = handled(u.name, isYesterday); const tSales = tH.filter((o) => o.payment === "paid").reduce((a, b) => a + grand(b), 0);
           return (
             <div className={"hz-staffact" + (isAdmin ? "" : " nosales")} key={u.id}>
               <span className="hz-staffact-name"><span className="hz-wp-av sm" style={{ background: `linear-gradient(135deg, ${ROLE_META[u.role].color}, var(--saffron))` }}>{React.createElement(ROLE_META[u.role].icon, { size: 14 })}</span><b>{u.name}</b><span className="hz-roletag" style={{ color: ROLE_META[u.role].color }}>{ROLE_META[u.role].label}</span>{branch === "all" && <BranchTag b={u.branch} />}</span>
@@ -2948,6 +3219,7 @@ function StaffNewOrder({ ctx, branch, isAdmin, myBranch, onClose }) {
   const [cat, setCat] = useState("All");
   const [q, setQ] = useState("");
   const [placing, setPlacing] = useState(false);
+  const [noteMsg, setNoteMsg] = useState("");
 
   const menu = menuForBranch(ctx.menu, br);
   const cats = ["All", ...new Set(menu.map((m) => m.cat))];
@@ -2961,18 +3233,29 @@ function StaffNewOrder({ ctx, branch, isAdmin, myBranch, onClose }) {
   const canPlace = chosen.length > 0 && (type !== "dinein" || table.trim()) && (type !== "carhop" || (vehicle.trim() && spot.trim())) && !placing;
 
   const place = async () => {
-    if (!canPlace) return;
+    // Tell the staffer exactly what's missing rather than leaving a dead button.
+    if (chosen.length === 0) { setNoteMsg("Add at least one item to the order."); return; }
+    if (type === "dinein" && !table.trim()) { setNoteMsg("Enter the table number for a dine-in order."); return; }
+    if (type === "carhop" && (!vehicle.trim() || !spot.trim())) { setNoteMsg("Enter the vehicle and parking spot for a curbside order."); return; }
+    if (placing) return;
+    setNoteMsg("");
     setPlacing(true);
     const items = chosen.map((m) => ({ name: m.name, qty: pick[m.id], price: m.price }));
     const customer = custName.trim() || (type === "dinein" ? `Table ${table}` : type === "carhop" ? `Car ${spot}` : "Walk-in");
-    await ctx.addOrder({
-      branch: br, type, items, customer,
-      table: type === "dinein" ? table.trim() : undefined,
-      vehicle: type === "carhop" ? vehicle.trim() : undefined,
-      spot: type === "carhop" ? spot.trim() : undefined,
-      source: "counter", payment: "unpaid",
-    });
-    setPlacing(false); onClose();
+    try {
+      await ctx.addOrder({
+        branch: br, type, items, customer,
+        table: type === "dinein" ? table.trim() : undefined,
+        vehicle: type === "carhop" ? vehicle.trim() : undefined,
+        spot: type === "carhop" ? spot.trim() : undefined,
+        source: "counter", payment: "unpaid",
+      });
+      setPlacing(false); onClose();
+    } catch (e) {
+      console.error("Counter order failed", e);
+      setPlacing(false);
+      setNoteMsg("Couldn't place the order — please try again.");
+    }
   };
 
   return (
@@ -3014,8 +3297,9 @@ function StaffNewOrder({ ctx, branch, isAdmin, myBranch, onClose }) {
       </div>
       {/* Summary + place */}
       <div className="hz-no-foot">
+        {noteMsg && <div className="hz-no-note">{noteMsg}</div>}
         <div className="hz-no-sum"><span>{count} item{count !== 1 ? "s" : ""} · {typeName}</span><b>{rs(sum)}</b></div>
-        <button className="hz-no-place" disabled={!canPlace} onClick={place}>{placing ? "Placing…" : <>Place order<ArrowRight size={15} /></>}</button>
+        <button className="hz-no-place" disabled={placing} onClick={place}>{placing ? "Placing…" : <>Place order<ArrowRight size={15} /></>}</button>
       </div>
     </div>
   );
@@ -3024,6 +3308,36 @@ function StaffNewOrder({ ctx, branch, isAdmin, myBranch, onClose }) {
 /* Admin sets each branch's daily opening hours. The customer-facing site then
    opens/closes automatically based on Pakistan time — no need to toggle by hand
    each day (the manual toggle still works as an override to close early). */
+/* Admin sets a promotional discount shown to every customer on the bill. Toggle
+   it on/off and adjust the percentage — changes apply live to new orders. */
+function DiscountEditor({ ctx }) {
+  const d = ctx.discount || { on: false, percent: 10, label: "Special Discount" };
+  const set = (patch) => ctx.setDiscount({ ...d, ...patch });
+  return (
+    <div className="hz-hourswrap">
+      <span className="hz-bs-lbl"><Percent size={14} />Customer discount<InfoTip label="About discount">Turn on a promotional discount to attract customers. It applies ONLY to orders customers place themselves — QR-code (dine-in), takeaway, curbside/car, and online orders. Orders taken by staff at the counter are not discounted. Shows on the customer's bill and updates live.</InfoTip></span>
+      <div className="hz-discrow">
+        <button className={"hz-disc-toggle" + (d.on ? " on" : "")} onClick={() => set({ on: !d.on })}>
+          <span className="hz-disc-knob" />{d.on ? "ON" : "OFF"}
+        </button>
+        <div className="hz-disc-field">
+          <label>Discount %</label>
+          <div className="hz-disc-pct">
+            <button onClick={() => set({ percent: Math.max(0, (d.percent || 0) - 5) })} disabled={!d.on}>−</button>
+            <b>{d.percent || 0}%</b>
+            <button onClick={() => set({ percent: Math.min(90, (d.percent || 0) + 5) })} disabled={!d.on}>+</button>
+          </div>
+        </div>
+        <div className="hz-disc-field grow">
+          <label>Label on bill</label>
+          <input value={d.label || ""} onChange={(e) => set({ label: e.target.value })} placeholder="Special Discount" disabled={!d.on} />
+        </div>
+      </div>
+      {d.on && <div className="hz-disc-note"><Tag size={12} />Self &amp; online orders (QR, takeaway, car, online) get <b>{d.percent}% off</b> — “{d.label || "Special Discount"}”. Counter orders are not discounted.</div>}
+    </div>
+  );
+}
+
 function HoursEditor({ ctx, branches }) {
   const HOURS_LIST = Array.from({ length: 25 }, (_, i) => i); // 0..24
   const set = (branchId, field, val) => {
@@ -3053,6 +3367,12 @@ function HoursEditor({ ctx, branches }) {
 function ManagerOps({ ctx, branch, onPrint, isAdmin }) {
   const inB = (o) => branch === "all" || o.branch === branch;
   const [newOrderOpen, setNewOrderOpen] = useState(false);
+  /* Order list can be shown two ways: "card" (the original detailed cards) or
+     "table" (compact rows for handling many orders fast). Staff toggle between
+     them; the choice is remembered for the session. In table view, clicking a
+     row expands a detail panel with add-items / edit / payment actions. */
+  const [viewMode, setViewMode] = useState("card");
+  const [expandedRow, setExpandedRow] = useState(null);
   const [dayFilter, setDayFilter] = useState("today"); // today | yesterday | week | all
   const DAY_FILTERS = [
     { id: "today", label: "Today", test: (ts) => isToday(ts) },
@@ -3078,7 +3398,17 @@ function ManagerOps({ ctx, branch, onPrint, isAdmin }) {
     (ACTIVE(b.status) - ACTIVE(a.status)) || (b.priority - a.priority) || ((b.q || 0) - (a.q || 0))
   );
   const active = all.filter((o) => ACTIVE(o.status));
-  const revenue = all.reduce((a, b) => a + grand(b), 0);
+  /* Revenue = money actually received. Only orders marked "paid" count, so this
+     matches the dashboard's Today's Sales. Unpaid / awaiting / pending (online,
+     unverified) orders are shown in the list but don't inflate revenue until the
+     payment is confirmed. */
+  const revenue = all.filter((o) => o.payment === "paid" && o.status !== "cancelled").reduce((a, b) => a + grand(b), 0);
+  /* Money still to be collected: every non-cancelled order that isn't yet paid —
+     unpaid (cash not taken), awaiting (customer hasn't paid online yet), and
+     pending (online payment claimed but not verified). Staff use this to see at a
+     glance how much is outstanding. */
+  const unpaidOrders = all.filter((o) => o.status !== "cancelled" && o.payment !== "paid");
+  const unpaidTotal = unpaidOrders.reduce((a, b) => a + grand(b), 0);
   const branches = branch === "all" ? BRANCHES.map((b) => b.id) : [branch];
   const team = branches.flatMap((b) => [
     ...ctx.branchWaiters(b).map((w) => ({ w, b, role: "waiter" })),
@@ -3099,6 +3429,12 @@ function ManagerOps({ ctx, branch, onPrint, isAdmin }) {
         <Kpi icon={Receipt} label="Revenue" val={rs(revenue)} c="#29D3A6" />
         <Kpi icon={CheckCircle2} label="Completed" val={all.filter((o) => o.status === "completed").length} c="#5A9CFF" />
       </div>
+      {unpaidOrders.length > 0 && (
+        <div className="hz-tocollect">
+          <div className="hz-tocollect-l"><span className="hz-tocollect-ic"><Wallet size={16} /></span><div><div className="hz-tocollect-lbl">Payment Pending — To Collect</div><div className="hz-tocollect-sub">{unpaidOrders.length} order{unpaidOrders.length > 1 ? "s" : ""} not paid yet</div></div></div>
+          <div className="hz-tocollect-amt">{rs(unpaidTotal)}</div>
+        </div>
+      )}
       {/* Take an order right from the dashboard (dine-in / takeaway / curbside). */}
       <button className="hz-takeorder" onClick={() => setNewOrderOpen(true)}><Plus size={16} />Take a new order</button>
       {newOrderOpen && <StaffNewOrder ctx={ctx} branch={branch} isAdmin={isAdmin} myBranch={branch === "all" ? "g91" : branch} onClose={() => setNewOrderOpen(false)} />}
@@ -3115,6 +3451,7 @@ function ManagerOps({ ctx, branch, onPrint, isAdmin }) {
 
       </div>
       <HoursEditor ctx={ctx} branches={branches} />
+      {isAdmin && <DiscountEditor ctx={ctx} />}
       <div className="hz-mgrid">
         <div className="hz-card">
           <div className="hz-card-h"><h3>Team Load</h3><span className="hz-card-sub">active now · done today</span></div>
@@ -3127,7 +3464,7 @@ function ManagerOps({ ctx, branch, onPrint, isAdmin }) {
           })}
         </div>
         <div className="hz-card hz-orderscard">
-          <div className="hz-card-h"><h3>All Orders</h3><span className="hz-card-sub">print → kitchen ticket + bill</span></div>
+          <div className="hz-card-h"><h3>All Orders</h3><div className="hz-viewtoggle"><button className={viewMode === "card" ? "on" : ""} onClick={() => setViewMode("card")}><LayoutGrid size={13} />Cards</button><button className={viewMode === "table" ? "on" : ""} onClick={() => setViewMode("table")}><Table2 size={13} />Table</button></div></div>
           <div className="hz-osearch"><Search size={15} /><input value={oq} onChange={(e) => setOq(e.target.value)} placeholder="Search order # or customer name…" />{oq && <button onClick={() => setOq("")}><X size={14} /></button>}</div>
           {!oqx && <div className="hz-daychips">{DAY_FILTERS.map((d) => <button key={d.id} className={"hz-daychip" + (dayFilter === d.id ? " on" : "")} onClick={() => setDayFilter(d.id)}>{d.label}</button>)}</div>}
           {oqx && <div className="hz-searchnote">Showing all matches for “{oq}” across every date</div>}
@@ -3141,9 +3478,75 @@ function ManagerOps({ ctx, branch, onPrint, isAdmin }) {
             return sections.map((g) => (
             <div key={g.label}>
               <div className={"hz-daysep hz-secsep " + g.kind}><g.icon size={13} />{g.label}<span className="hz-daysep-n">{g.items.length} order{g.items.length > 1 ? "s" : ""}</span></div>
+              {viewMode === "table" ? (
+                <div className="hz-otable-wrap">
+                  <table className="hz-otable">
+                    <thead><tr><th>Order</th><th>Type</th><th className="hz-hide-sm">Customer</th><th className="hz-hide-sm">Items</th><th>Amount</th><th>Status</th><th className="hz-hide-sm">Staff</th><th>Action</th></tr></thead>
+                    <tbody>
+                      {g.items.map((o) => {
+                        const del = o.type === "delivery";
+                        const nxt = nextStageAction(o, ctx);
+                        const isExp = expandedRow === o.id;
+                        return (
+                          <React.Fragment key={o.id}>
+                            <tr className={"hz-otr" + (o.status === "new" ? " isnew" : "") + (!ACTIVE(o.status) ? " isdone" : "") + (isExp ? " exp" : "") + (flashing(ctx, o.id) ? " flash" : "")} onClick={() => setExpandedRow(isExp ? null : o.id)}>
+                              <td><span className={"hz-otr-chev" + (isExp ? " open" : "")}><ChevronRight size={12} /></span><b className="hz-otr-num">#{o.q}</b></td>
+                              <td><OrderBadge o={o} /></td>
+                              <td className="hz-hide-sm">{o.customer}</td>
+                              <td className="hz-hide-sm hz-otr-items">{o.items.map((i) => `${i.qty}× ${i.name}`).join(" · ")}</td>
+                              <td><b>{rs(grand(o))}</b>{o.discAmt > 0 && <span className="hz-otr-disc"> −{o.discPercent}%</span>}</td>
+                              <td><Badge s={o.status} sm /></td>
+                              <td className="hz-hide-sm">{o.waiter}</td>
+                              <td onClick={(e) => e.stopPropagation()}>
+                                <div className="hz-otr-acts">
+                                  {nxt && <button className={"hz-stagebtn stg-" + o.status} onClick={nxt.action} title={nxt.sub}>{nxt.label}</button>}
+                                  {!nxt && <span className="hz-stagedone">Completed</span>}
+                                  <button className="hz-mini" title="Print kitchen / bill" onClick={() => doPrint(o)}><Receipt size={13} /></button>
+                                </div>
+                              </td>
+                            </tr>
+                            {isExp && (
+                              <tr className="hz-otr-detail"><td colSpan={8}><div className="hz-otr-panel" onClick={(e) => e.stopPropagation()}>
+                                <div className="hz-otr-meta">
+                                  <span><User size={12} />{o.customer}</span>
+                                  <span>{del ? <Bike size={12} /> : <Users size={12} />}{o.waiter}</span>
+                                  <span><Clock size={12} />{clock(o.createdAt)}</span>
+                                  <BranchTag b={o.branch} />
+                                  {ACTIVE(o.status) && <span className="hz-qpos">Q#{ctx.queue[o.id]}</span>}
+                                  <span className={"hz-pay " + o.payment}>{o.payment === "paid" ? "Paid" : o.payment === "pending" ? "Verify payment" : o.payment === "awaiting" ? "Awaiting payment" : "Unpaid"}</span>
+                                  {ACTIVE(o.status) && <span className="hz-eta">ETA {etaMins(o)}m</span>}
+                                </div>
+                                {(o.payProof || (o.payProofs && o.payProofs.length > 0)) && <ProofView o={o} q={o.q} />}
+                                <div className="hz-otr-quickacts">
+                                  <button className="hz-printbtn" onClick={() => doPrint(o)}><Receipt size={13} />{o.status === "new" ? "Print" : "Re-print"}</button>
+                                  <button className={"hz-mini" + (o.priority ? " active" : "")} title="Priority" onClick={() => ctx.togglePriority(o.id)}><Star size={13} /></button>
+                                  {o.payment === "unpaid" && <button className="hz-mini" title="Mark paid — cash received" onClick={() => ctx.setPaid(o.id)}><Wallet size={13} /></button>}
+                                  {o.payment === "pending" && <>
+                                    <button className="hz-mini" title="Verify — online payment received" onClick={() => ctx.setPaid(o.id)}><ShieldCheck size={13} /></button>
+                                    <button className="hz-mini" title="Not received — switch to cash" onClick={() => ctx.setUnpaid(o.id)}><AlertTriangle size={13} /></button>
+                                  </>}
+                                  {o.payment === "awaiting" && <>
+                                    <button className="hz-mini" title="Payment received — mark paid" onClick={() => ctx.setPaid(o.id)}><ShieldCheck size={13} /></button>
+                                    <button className="hz-mini" title="Customer will pay cash — switch to unpaid" onClick={() => ctx.setUnpaid(o.id)}><Wallet size={13} /></button>
+                                  </>}
+                                  {isAdmin && <button className="hz-mini danger" title="Delete this order" onClick={() => { if (window.confirm(`Delete order #${o.q}? This permanently removes it and cannot be undone.`)) ctx.cancel(o.id); }}><Trash2 size={13} /></button>}
+                                </div>
+                                {o.status !== "completed" && <StageIcons o={o} ctx={ctx} />}
+                                {ACTIVE(o.status) && <AddItemsBar o={o} ctx={ctx} />}
+                                {ACTIVE(o.status) && <EditOrderBar o={o} ctx={ctx} />}
+                                {o.type === "delivery" && ACTIVE(o.status) && <DeliveryFeeBar o={o} ctx={ctx} />}
+                              </div></td></tr>
+                            )}
+                          </React.Fragment>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
               <div className="hz-stack">{g.items.map((o) => { const T = typeMeta(o); const del = o.type === "delivery"; return (
             <div className={"hz-mrow" + (flashing(ctx, o.id) ? " flash" : "") + (o.status === "new" ? " isnew" : "")} key={o.id}>
-              <div className="hz-mhead"><span className="hz-tq"><Hash size={12} />{o.q}</span><Badge s={o.status} sm /><BranchTag b={o.branch} />{ACTIVE(o.status) && <span className="hz-qpos">Q#{ctx.queue[o.id]}</span>}{(o.source === "qr" || o.source === "online" || o.source === "car") && <span className="hz-srctag">{o.source}</span>}<span className={"hz-pay " + o.payment}>{o.payment === "paid" ? "Paid" : o.payment === "pending" ? "Verify payment" : o.payment === "awaiting" ? "Awaiting payment" : "Unpaid"}</span></div>
+              <div className="hz-mhead"><span className="hz-tq"><Hash size={12} />{o.q}</span><OrderBadge o={o} /><Badge s={o.status} sm /><BranchTag b={o.branch} />{ACTIVE(o.status) && <span className="hz-qpos">Q#{ctx.queue[o.id]}</span>}{(o.source === "qr" || o.source === "online" || o.source === "car") && <span className="hz-srctag">{o.source}</span>}<span className={"hz-pay " + o.payment}>{o.payment === "paid" ? "Paid" : o.payment === "pending" ? "Verify payment" : o.payment === "awaiting" ? "Awaiting payment" : "Unpaid"}</span></div>
               <div className="hz-mmeta"><span><T.icon size={12} />{T.label}</span><span><User size={12} />{o.customer}</span><span>{del ? <Bike size={12} /> : <Users size={12} />}{o.waiter}</span><span><Clock size={12} />{clock(o.createdAt)}</span></div>
               <div className="hz-mitems">{o.items.map((i) => `${i.qty}× ${i.name}`).join(" · ")}</div>
               {(o.payProof || (o.payProofs && o.payProofs.length > 0)) && <ProofView o={o} q={o.q} />}
@@ -3156,6 +3559,10 @@ function ManagerOps({ ctx, branch, onPrint, isAdmin }) {
                     <button className="hz-mini" title="Verify — online payment received" onClick={() => ctx.setPaid(o.id)}><ShieldCheck size={13} /></button>
                     <button className="hz-mini" title="Not received — switch to cash" onClick={() => ctx.setUnpaid(o.id)}><AlertTriangle size={13} /></button>
                   </>}
+                  {o.payment === "awaiting" && <>
+                    <button className="hz-mini" title="Payment received — mark paid" onClick={() => ctx.setPaid(o.id)}><ShieldCheck size={13} /></button>
+                    <button className="hz-mini" title="Customer will pay cash — switch to unpaid" onClick={() => ctx.setUnpaid(o.id)}><Wallet size={13} /></button>
+                  </>}
                   {isAdmin && <button className="hz-mini danger" title="Delete this order" onClick={() => { if (window.confirm(`Delete order #${o.q}? This permanently removes it and cannot be undone.`)) ctx.cancel(o.id); }}><Trash2 size={13} /></button>}</div>
               {/* Every stage the customer's own tracking screen shows, as clickable icons —
                   tapping one updates their screen live. */}
@@ -3167,6 +3574,7 @@ function ManagerOps({ ctx, branch, onPrint, isAdmin }) {
               {ACTIVE(o.status) && <EditOrderBar o={o} ctx={ctx} />}
               {o.type === "delivery" && ACTIVE(o.status) && <DeliveryFeeBar o={o} ctx={ctx} />}
             </div>); })}</div>
+              )}
             </div>
           ));})()}
         </div>
@@ -3196,9 +3604,20 @@ function Reports({ ctx, branch }) {
     return [...s].sort((a, b) => b - a);
   }, [orders, purchases]);
 
-  const [cat, setCat] = useState("general");   // general | sales | stock | salaries
+  const [cat, setCat] = useState("general");   // general | sales | items | stock | salaries
   const [year, setYear] = useState(years[0]);
   const [month, setMonth] = useState(-1);       // -1 = whole year, 0-11 = a month
+  const [itemPeriod, setItemPeriod] = useState("today"); // today|yesterday|week|month|year — used by the Items report
+  // Manual day-sale entry (for days the system wasn't used)
+  const [msOpen, setMsOpen] = useState(false);
+  const [msBranch, setMsBranch] = useState(branch === "all" ? "g91" : branch);
+  const [msDate, setMsDate] = useState("");
+  const [msAmount, setMsAmount] = useState("");
+  const [msEditId, setMsEditId] = useState(null);   // which manual sale is being edited
+  const [msEditAmt, setMsEditAmt] = useState("");
+  const [msEditDate, setMsEditDate] = useState("");
+  // All manual day-sales in the selected branch, newest first.
+  const manualSales = orders.filter((o) => o.source === "manual").sort((a, b) => b.createdAt - a.createdAt);
 
   const money = (n) => "Rs " + Math.round(n).toLocaleString("en-PK");
   const inSel = (ts) => { const d = new Date(ts); return d.getFullYear() === year && (month === -1 || d.getMonth() === month); };
@@ -3226,6 +3645,34 @@ function Reports({ ctx, branch }) {
   const salesByType = TYPES.map(([id, label]) => { const os = selOrders.filter((o) => o.type === id); return { label, n: os.length, sum: os.reduce((a, b) => a + grand(b), 0) }; }).filter((r) => r.n > 0);
   const salesTotal = selOrders.reduce((a, b) => a + grand(b), 0);
 
+  /* Item-wise sales: how many of each menu item sold, and the money it brought
+     in, over the selected period. The Items report has its own quick period
+     picker (today / yesterday / this week / this month / this year) so staff can
+     see item trends day by day, not just per calendar month. */
+  const ITEM_PERIODS = [["today", "Today"], ["yesterday", "Yesterday"], ["week", "This week"], ["month", "This month"], ["year", "This year"]];
+  const itemInPeriod = (ts) => {
+    const n = now();
+    if (itemPeriod === "today") return ts >= dayStart(n);
+    if (itemPeriod === "yesterday") return ts >= dayStart(n) - DAY && ts < dayStart(n);
+    if (itemPeriod === "week") return ts >= dayStart(n) - 6 * DAY;        // last 7 days incl today
+    if (itemPeriod === "month") { const d = new Date(ts), c = new Date(n); return d.getMonth() === c.getMonth() && d.getFullYear() === c.getFullYear(); }
+    if (itemPeriod === "year") { const d = new Date(ts), c = new Date(n); return d.getFullYear() === c.getFullYear(); }
+    return true;
+  };
+  const itemPeriodLabel = (ITEM_PERIODS.find((p) => p[0] === itemPeriod) || [])[1] || "";
+  const itemOrders = orders.filter((o) => itemInPeriod(o.createdAt));
+  const itemSales = useMemo(() => {
+    const map = {};
+    itemOrders.forEach((o) => (o.items || []).forEach((it) => {
+      const key = it.name;
+      if (!map[key]) map[key] = { name: key, qty: 0, sum: 0 };
+      map[key].qty += it.qty || 0;
+      map[key].sum += (it.price || 0) * (it.qty || 0);
+    }));
+    return Object.values(map).sort((a, b) => b.sum - a.sum);
+  }, [itemOrders]);
+  const itemsTotal = itemSales.reduce((a, r) => ({ qty: a.qty + r.qty, sum: a.sum + r.sum }), { qty: 0, sum: 0 });
+
   // Stock: group purchases by item, plus the raw list
   const stockByItem = Object.values(selPurch.reduce((acc, p) => { const k = p.item.toLowerCase(); (acc[k] = acc[k] || { item: p.item, unit: p.unit, qty: 0, cost: 0, n: 0 }); acc[k].qty += p.qty; acc[k].cost += p.cost; acc[k].n += 1; return acc; }, {})).sort((a, b) => b.cost - a.cost);
   const stockTotal = selPurch.reduce((a, b) => a + b.cost, 0);
@@ -3238,7 +3685,7 @@ function Reports({ ctx, branch }) {
   }).filter((r) => r.paid || r.adv);
   const salTot = salRows.reduce((a, r) => ({ paid: a.paid + r.paid, adv: a.adv + r.adv }), { paid: 0, adv: 0 });
 
-  const CATS = [["general", BarChart3, "General"], ["sales", TrendingUp, "Sales"], ["stock", Boxes, "Stock"], ["salaries", Wallet, "Salaries"]];
+  const CATS = [["general", BarChart3, "General"], ["sales", TrendingUp, "Sales"], ["items", UtensilsCrossed, "Items"], ["stock", Boxes, "Stock"], ["salaries", Wallet, "Salaries"]];
 
   const printReport = () => {
     const w = window.open("", "_blank", "width=820,height=920");
@@ -3254,6 +3701,11 @@ function Reports({ ctx, branch }) {
       head = "<tr><th>Order type</th><th class=r>Orders</th><th class=r>Sales</th></tr>";
       rowsHtml = salesByType.map((r) => `<tr><td>${r.label}</td><td class=r>${r.n}</td><td class=r>${money(r.sum)}</td></tr>`).join("");
       footHtml = `<tr class=tot><td>Total</td><td class=r>${selOrders.length}</td><td class=r>${money(salesTotal)}</td></tr>`;
+    } else if (cat === "items") {
+      title = "Item sales · " + itemPeriodLabel;
+      head = "<tr><th>Item</th><th class=r>Qty sold</th><th class=r>Sales</th></tr>";
+      rowsHtml = itemSales.map((r) => `<tr><td>${r.name}</td><td class=r>${r.qty}</td><td class=r>${money(r.sum)}</td></tr>`).join("");
+      footHtml = `<tr class=tot><td>Total</td><td class=r>${itemsTotal.qty}</td><td class=r>${money(itemsTotal.sum)}</td></tr>`;
     } else if (cat === "stock") {
       title = "Stock purchased · " + periodLabel;
       head = "<tr><th>Item</th><th class=r>Qty</th><th class=r>Buys</th><th class=r>Total cost</th></tr>";
@@ -3301,6 +3753,40 @@ function Reports({ ctx, branch }) {
 
       {/* ---- GENERAL ---- */}
       {cat === "general" && <>
+        <div className="hz-mssale">
+          <button className="hz-mssale-toggle" onClick={() => setMsOpen((v) => !v)}><Plus size={14} />Add manual day-sale <span>(for a day the system wasn't used)</span></button>
+          {msOpen && <div className="hz-mssale-form">
+            <label><span>Branch</span>
+              <div className="hz-segt sm" style={{ margin: 0 }}>{BRANCHES.map((b) => <button key={b.id} className={msBranch === b.id ? "on" : ""} onClick={() => setMsBranch(b.id)}>{b.name}</button>)}</div>
+            </label>
+            <label><span>Date</span><input type="date" value={msDate} max={new Date().toISOString().slice(0, 10)} onChange={(e) => setMsDate(e.target.value)} /></label>
+            <label><span>Total sale (Rs)</span><input value={msAmount} onChange={(e) => setMsAmount(e.target.value.replace(/[^\d]/g, ""))} placeholder="e.g. 25000" /></label>
+            <button className="hz-mssale-add" disabled={!msDate || !(+msAmount > 0)} onClick={() => { if (ctx.addManualSale(msBranch, +msAmount, msDate)) { setMsAmount(""); setMsDate(""); setMsOpen(false); } }}><Plus size={14} />Add sale</button>
+          </div>}
+          {manualSales.length > 0 && <div className="hz-mslist">
+            <div className="hz-mslist-h">Manual day-sales ({manualSales.length})</div>
+            {manualSales.map((m) => {
+              const amt = m.items?.[0]?.price || 0;
+              if (msEditId === m.id) return (
+                <div className="hz-msrow editing" key={m.id}>
+                  <input type="date" value={msEditDate} max={new Date().toISOString().slice(0, 10)} onChange={(e) => setMsEditDate(e.target.value)} />
+                  <div className="hz-costin"><em>Rs</em><input value={msEditAmt} onChange={(e) => setMsEditAmt(e.target.value.replace(/[^\d]/g, ""))} placeholder="0" /></div>
+                  <button className="hz-mini" title="Save" onClick={() => { if (ctx.editManualSale(m.id, { amount: +msEditAmt, dateStr: msEditDate, branch: m.branch })) setMsEditId(null); }}><Check size={13} /></button>
+                  <button className="hz-mini" title="Cancel" onClick={() => setMsEditId(null)}><X size={13} /></button>
+                </div>
+              );
+              return (
+                <div className="hz-msrow" key={m.id}>
+                  <span className="hz-msrow-date">{dayLabel(m.createdAt)} · {new Date(m.createdAt).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}</span>
+                  <BranchTag b={m.branch} />
+                  <span className="hz-msrow-amt">{rs(amt)}</span>
+                  <button className="hz-mini" title="Edit" onClick={() => { setMsEditId(m.id); setMsEditAmt(String(amt)); setMsEditDate(new Date(m.createdAt).toISOString().slice(0, 10)); }}><Pencil size={13} /></button>
+                  <button className="hz-mini danger" title="Delete" onClick={() => { if (window.confirm(`Delete this manual sale of ${rs(amt)}?`)) ctx.cancel(m.id); }}><Trash2 size={13} /></button>
+                </div>
+              );
+            })}
+          </div>}
+        </div>
         <div className="hz-mkpis" style={{ marginTop: 4 }}>
           <Kpi icon={TrendingUp} label={`${year} Sales`} val={rs(genTot.sales)} c="#29D3A6" />
           <Kpi icon={Boxes} label={`${year} Stock`} val={rs(genTot.stock)} c="#FF8A5C" />
@@ -3327,6 +3813,17 @@ function Reports({ ctx, branch }) {
           {salesByType.length === 0 && <Empty text="No sales in this period." />}
           {salesByType.map((r) => <div className="hz-rep-row3" key={r.label}><span className="hz-rep-mn">{r.label}</span><span>{r.n}</span><span className="hz-rep-sale">{rs(r.sum)}</span></div>)}
           {salesByType.length > 0 && <div className="hz-rep-row3 tot"><span className="hz-rep-mn">Total</span><span>{selOrders.length}</span><span className="hz-rep-sale">{rs(salesTotal)}</span></div>}
+        </div>
+      </div>}
+
+      {cat === "items" && <div className="hz-card" style={{ marginTop: 4 }}>
+        <div className="hz-card-h"><h3>Item sales · {itemPeriodLabel}</h3><span className="hz-card-sub">{itemSales.length} items · {itemsTotal.qty} sold · {money(itemsTotal.sum)}</span></div>
+        <div className="hz-itemperiods">{ITEM_PERIODS.map(([id, label]) => <button key={id} className={"hz-daychip" + (itemPeriod === id ? " on" : "")} onClick={() => setItemPeriod(id)}>{label}</button>)}</div>
+        <div className="hz-reptable">
+          <div className="hz-rep-head3"><span>Item</span><span>Qty sold</span><span>Sales</span></div>
+          {itemSales.length === 0 && <Empty text="No items sold in this period." />}
+          {itemSales.map((r) => <div className="hz-rep-row3" key={r.name}><span className="hz-rep-mn">{r.name}</span><span>{r.qty}</span><span className="hz-rep-sale">{rs(r.sum)}</span></div>)}
+          {itemSales.length > 0 && <div className="hz-rep-row3 tot"><span className="hz-rep-mn">Total</span><span>{itemsTotal.qty}</span><span className="hz-rep-sale">{rs(itemsTotal.sum)}</span></div>}
         </div>
       </div>}
 
@@ -3385,7 +3882,46 @@ function Inventory({ ctx, branch, isAdmin }) {
   const stockValue = inv.reduce((a, it) => a + it.stock * lastCost(it.name, it.branch), 0);
   const [editId, setEditId] = useState(null);   // which inventory row is being edited
   const [nm, setNm] = useState(""); const [unit, setUnit] = useState(""); const [qty, setQty] = useState(""); const [cost, setCost] = useState("");
+  const [customItem, setCustomItem] = useState(false);   // true when "Other…" is chosen so a free-text box shows
   const [buyDate, setBuyDate] = useState("");   // optional purchase date (YYYY-MM-DD); blank = today
+  // Editing a stock entry (row in the Stock entries list)
+  const [entEdit, setEntEdit] = useState(null);   // purchase id being edited
+  const [entQty, setEntQty] = useState(""); const [entCost, setEntCost] = useState(""); const [entDate, setEntDate] = useState("");
+  /* Month picker for the "what came in" dashboard. Value is a YYYY-M key, or
+     "all" for everything. Defaults to the current month. */
+  const nowD = new Date();
+  const [invMonth, setInvMonth] = useState(`${nowD.getFullYear()}-${nowD.getMonth()}`);
+  // Build the list of months that actually have purchases, newest first.
+  const invMonthOpts = useMemo(() => {
+    const set = new Set();
+    purchases.forEach((p) => { const d = new Date(p.date); set.add(`${d.getFullYear()}-${d.getMonth()}`); });
+    set.add(`${nowD.getFullYear()}-${nowD.getMonth()}`); // always include current month
+    return [...set].sort((a, b) => { const [ay, am] = a.split("-").map(Number), [by, bm] = b.split("-").map(Number); return by - bm === 0 ? bm - am : by - ay; });
+  }, [purchases]);
+  const MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const monthLabel = (key) => { if (key === "all") return "All time"; const [y, m] = key.split("-").map(Number); return `${MONTHS_SHORT[m]} ${y}`; };
+  // Purchases in the selected month, summed per item → "Eggs · 25 dozens · Rs 5,000".
+  const purchInMonth = purchases.filter((p) => { if (invMonth === "all") return true; const d = new Date(p.date); return `${d.getFullYear()}-${d.getMonth()}` === invMonth; });
+  const cameInByItem = useMemo(() => {
+    const map = {};
+    // Exclude cost-only adjustment records (costEdit) — they aren't real stock-ins.
+    // Everything else is grouped by item name, so items typed via "Other…" show
+    // up here exactly like dropdown items do.
+    purchInMonth.filter((p) => !p.costEdit).forEach((p) => {
+      const k = p.item.trim().toLowerCase();
+      if (!map[k]) map[k] = { item: p.item.trim(), unit: p.unit || "units", qty: 0, cost: 0 };
+      map[k].qty += p.qty || 0;
+      map[k].cost += p.cost || 0;
+    });
+    // Sort by cost, then by qty, so 0-cost items (added without a price) still appear.
+    return Object.values(map).sort((a, b) => (b.cost - a.cost) || (b.qty - a.qty));
+  }, [purchInMonth]);
+  const cameInTotal = cameInByItem.reduce((a, r) => a + r.cost, 0);
+  const cameInQty = cameInByItem.reduce((a, r) => a + r.qty, 0);
+  /* Every individual stock add in the selected month, newest first, each kept as
+     its own entry (NOT merged) so "10 eggs yesterday" and "50 eggs today" show as
+     two separate dated rows. Cost-only edits (costEdit) are hidden here. */
+  const monthEntries = purchInMonth.filter((p) => !p.costEdit).sort((a, b) => b.date - a.date);
   const [addBranch, setAddBranch] = useState(branch === "all" ? "g91" : branch);
   const targetBranch = branch === "all" ? addBranch : branch;
   const addStock = () => {
@@ -3394,9 +3930,9 @@ function Inventory({ ctx, branch, isAdmin }) {
        the right calendar day regardless of timezone; blank = right now. */
     const ts = buyDate ? new Date(buyDate + "T12:00:00+05:00").getTime() : now();
     ctx.buyStock(targetBranch, nm.trim(), unit.trim() || "units", +qty, +cost || 0, ctx.myName || "Manager", ts);
-    setNm(""); setUnit(""); setQty(""); setCost(""); setBuyDate("");
+    setNm(""); setUnit(""); setQty(""); setCost(""); setBuyDate(""); setCustomItem(false);
   };
-  const recent = purchases.slice().sort((a, b) => b.date - a.date).slice(0, 8);
+
   return (
     <>
       {/* Business snapshot — full money view (stock spend vs sales vs profit) is
@@ -3414,15 +3950,48 @@ function Inventory({ ctx, branch, isAdmin }) {
         <Kpi icon={Boxes} label="Stock Value Now" val={rs(Math.round(stockValue))} c="#FFB22C" />
         <Kpi icon={ShoppingBag} label="Bought Today" val={rs(todaySpend)} c="#FF8A5C" />
       </div>}
+
+      {/* What came in — purchased items for the selected month, as cards */}
+      <div className="hz-card" style={{ marginBottom: 14, maxWidth: 760, marginLeft: "auto", marginRight: "auto" }}>
+        <div className="hz-card-h">
+          <div><h3>What came in</h3><span className="hz-card-sub">{monthLabel(invMonth)} · {cameInByItem.length} items{isAdmin ? ` · total ${rs(cameInTotal)}` : ""}</span></div>
+          <select className="hz-repmonth" value={invMonth} onChange={(e) => setInvMonth(e.target.value)}>
+            {invMonthOpts.map((k) => <option key={k} value={k}>{monthLabel(k)}</option>)}
+            <option value="all">All time</option>
+          </select>
+        </div>
+        {cameInByItem.length === 0
+          ? <Empty text={`Nothing purchased in ${monthLabel(invMonth)}.`} />
+          : <>
+            {isAdmin && <div className="hz-camein-total"><span><Boxes size={14} />{cameInByItem.length} items</span><b>Total spent: {rs(cameInTotal)}</b></div>}
+            <div className="hz-camein-grid">
+              {cameInByItem.map((r) => (
+                <div className="hz-camein-card" key={r.item}>
+                  <div className="hz-camein-name">{r.item}</div>
+                  <div className="hz-camein-qty">{(+r.qty).toLocaleString("en-PK")} <span>{r.unit}</span></div>
+                  {isAdmin && <div className="hz-camein-cost">{rs(r.cost)}</div>}
+                </div>
+              ))}
+            </div>
+          </>}
+      </div>
+
       <div className="hz-invlayout">
         <div className="hz-card">
-          <div className="hz-card-h"><h3>Inventory</h3><span className="hz-card-sub">{inv.length} items · admin &amp; manager</span></div>
+          <div className="hz-card-h"><h3>Add stock</h3><span className="hz-card-sub">record what came in · admin &amp; manager</span></div>
           <div className="hz-addstock">
             <div className="hz-addstock-h"><PackagePlus size={13} />Add / restock at <b style={{ color: "var(--ember)" }}>&nbsp;{branchName(targetBranch)}</b><InfoTip label="About adding stock">Type any item name — it is created automatically if it doesn't exist yet.<br /><br />Entering the cost you paid records the purchase, which feeds the “Stock In” totals and the dashboard's money in vs out.</InfoTip></div>
             {branch === "all" && <div className="hz-segt sm" style={{ margin: "0 0 9px" }}>{BRANCHES.map((b) => <button key={b.id} className={addBranch === b.id ? "on" : ""} onClick={() => setAddBranch(b.id)}>{b.name}</button>)}</div>}
             <div className="hz-stockform">
               <label className="hz-sf-item"><span>Item name</span>
-                <input value={nm} onChange={(e) => setNm(e.target.value)} placeholder="e.g. Chicken" /></label>
+                {customItem
+                  ? <div className="hz-sf-custom"><input value={nm} onChange={(e) => setNm(e.target.value)} placeholder="Type new item" autoFocus /><button type="button" className="hz-sf-back" title="Back to list" onClick={() => { setCustomItem(false); setNm(""); }}><X size={13} /></button></div>
+                  : <select value={nm} onChange={(e) => { if (e.target.value === "__other__") { setCustomItem(true); setNm(""); } else setNm(e.target.value); }}>
+                      <option value="">Select item…</option>
+                      {INVENTORY_ITEMS.map((it) => <option key={it} value={it}>{it}</option>)}
+                      <option value="__other__">➕ Other (type new)…</option>
+                    </select>}
+              </label>
               <label className="hz-sf-qty"><span>Qty</span>
                 <input value={qty} onChange={(e) => setQty(e.target.value.replace(/[^\d.]/g, ""))} placeholder="10" /></label>
               <label className="hz-sf-unit"><span>Unit</span>
@@ -3434,45 +4003,45 @@ function Inventory({ ctx, branch, isAdmin }) {
               <button className="hz-sf-btn" disabled={!nm.trim() || !(+qty > 0)} onClick={addStock}><Plus size={15} />Add stock</button>
             </div>
           </div>
-          <div className="hz-invgrid">{inv.map((it) => { const c = lastCost(it.name, it.branch); const lastP = purchases.filter((p) => p.item.toLowerCase() === it.name.toLowerCase() && p.branch === it.branch).sort((x, y) => y.date - x.date)[0];
-            if (editId === it.id) return <InvEditRow key={it.id} it={it} onCancel={() => setEditId(null)} onSave={(patch) => { ctx.updateInventory(it.id, patch); setEditId(null); }} />;
-            return (<div className="hz-invrow2" key={it.id}>
-              <div className="hz-inv-ic"><Package size={17} /></div>
-              <div className="hz-inv-main">
-                <div className="hz-inv-top"><b>{it.name}</b>{branch === "all" && <BranchTag b={it.branch} />}</div>
-                <div className="hz-inv-meta">
-                  <span><Boxes size={11} />In stock: {it.stock} {it.unit}{c > 0 ? ` · worth ~${rs(Math.round(it.stock * c))}` : ""}</span>
-                  {lastP && <span><Receipt size={11} />Last buy: {lastP.qty} {it.unit} for {rs(lastP.cost)} · {dateShort(lastP.date)}{lastP.by ? ` · ${lastP.by}` : ""}</span>}
-                  {it.addedBy && <span><Plus size={11} />Added by {it.addedBy}{it.addedAt ? ` · ${dateShort(it.addedAt)}` : ""}</span>}
-                  {it.editedBy && it.editedAt && <span><Pencil size={11} />Edited by {it.editedBy} · {dateShort(it.editedAt)}</span>}
-                </div>
+        </div>
+        <div className="hz-card hz-buypanel">
+          <div className="hz-card-h"><div><h3>Stock entries</h3><span className="hz-card-sub">{monthLabel(invMonth)} · each add listed separately by date</span></div></div>
+          {isAdmin && <div className="hz-buysum"><div><span className="hz-buysum-l">{monthLabel(invMonth)}</span><b>{rs(cameInTotal)}</b></div><div><span className="hz-buysum-l">Entries</span><b>{monthEntries.length}</b></div></div>}
+          <div className="hz-buyhist">
+            {monthEntries.length === 0 && <Empty text={`No stock added in ${monthLabel(invMonth)}.`} />}
+            {monthEntries.map((p) => entEdit === p.id ? (
+              <div className="hz-buyrow editing" key={p.id}>
+                <span className="hz-buyitem-ed">{p.item}</span>
+                <div className="hz-ent-f"><label>Qty</label><input value={entQty} onChange={(e) => setEntQty(e.target.value.replace(/[^\d.]/g, ""))} placeholder="0" /></div>
+                {isAdmin && <div className="hz-ent-f"><label>Cost</label><input value={entCost} onChange={(e) => setEntCost(e.target.value.replace(/[^\d]/g, ""))} placeholder="0" /></div>}
+                <div className="hz-ent-f"><label>Date</label><input type="date" value={entDate} max={new Date().toISOString().slice(0, 10)} onChange={(e) => setEntDate(e.target.value)} /></div>
+                <button className="hz-mini" title="Save" onClick={() => { if (ctx.editPurchase(p.id, { qty: +entQty, cost: +entCost, dateStr: entDate })) setEntEdit(null); }}><Check size={13} /></button>
+                <button className="hz-mini" title="Cancel" onClick={() => setEntEdit(null)}><X size={13} /></button>
               </div>
-              <div className="hz-inv-right">
-                {isAdmin && c > 0 && <div className="hz-inv-cost">~{rs(Math.round(c))}/{it.unit}</div>}
+            ) : (
+              <div className="hz-buyrow" key={p.id}>
+                <span className="hz-tq"><Boxes size={11} />{p.qty} {p.unit}</span>
+                <span className="hz-buyitem">{p.item}{branch === "all" && <BranchTag b={p.branch} />}</span>
+                {isAdmin && <span className="hz-buycost">{rs(p.cost)}</span>}
+                <span className="hz-buydate">{dayNum(p.date)} {monthShort(monthKey(p.date))}</span>
+                {isAdmin && <button className="hz-mini" title="Edit this entry" onClick={() => { setEntEdit(p.id); setEntQty(String(p.qty)); setEntCost(String(p.cost || 0)); setEntDate(new Date(p.date).toISOString().slice(0, 10)); }}><Pencil size={13} /></button>}
+                {isAdmin && <button className="hz-mini danger" title="Delete this entry" onClick={() => { if (window.confirm(`Delete this stock entry: ${p.qty} ${p.unit} ${p.item}?`)) ctx.deletePurchase(p.id); }}><Trash2 size={13} /></button>}
               </div>
-              <div className="hz-macts"><button className="hz-mini" title="Edit item" aria-label="Edit item" onClick={() => setEditId(it.id)}><Pencil size={13} /></button><button className="hz-mini danger" title="Remove item" aria-label="Remove item" onClick={() => { if (askConfirm(`Remove "${it.name}" from inventory?`)) ctx.deleteInventory(it.id); }}><Trash2 size={13} /></button></div>
-            </div>); })}
-            {inv.length === 0 && <Empty text="No items yet — add one above." />}
+            ))}
           </div>
         </div>
-        {isAdmin && <div className="hz-card hz-buypanel">
-          <div className="hz-card-h"><h3>Stock purchases</h3><span className="hz-card-sub">money spent on stock</span></div>
-          <div className="hz-buysum"><div><span className="hz-buysum-l">This month</span><b>{rs(monthSpend)}</b></div><div><span className="hz-buysum-l">Today</span><b>{rs(todaySpend)}</b></div></div>
-          <div className="hz-buyhist">
-            {recent.length === 0 && <Empty text="No purchases logged. Add stock with a cost above." />}
-            {recent.map((p) => <div className="hz-buyrow" key={p.id}><span className="hz-tq"><Boxes size={11} />{p.qty} {p.unit}</span><span className="hz-buyitem">{p.item}{branch === "all" && <BranchTag b={p.branch} />}</span><span className="hz-buycost">{rs(p.cost)}</span><span className="hz-buydate">{dayNum(p.date)} {monthShort(monthKey(p.date))}</span></div>)}
-          </div>
-        </div>}
       </div>
     </>
   );
 }
 /* Inline editor for a stock item: name, unit, current quantity and the
    low-stock threshold that triggers the "low" warning. */
-function InvEditRow({ it, onCancel, onSave }) {
+function InvEditRow({ it, onCancel, onSave, lastCostPerUnit, isAdmin }) {
   const [n, setN] = useState(it.name);
   const [u, setU] = useState(it.unit);
   const [st, setSt] = useState(String(it.stock));
+  // Cost per unit, pre-filled from the latest purchase so admin can correct it.
+  const [cpu, setCpu] = useState(lastCostPerUnit ? String(Math.round(lastCostPerUnit)) : "");
   const ok = n.trim() && u.trim() && st !== "";
   return (
     <div className="hz-editrow">
@@ -3483,9 +4052,10 @@ function InvEditRow({ it, onCancel, onSave }) {
           <label>Unit<input value={u} onChange={(e) => setU(e.target.value)} placeholder="kg / pcs / L" /></label>
           <label>Current stock<input value={st} onChange={(e) => setSt(e.target.value.replace(/[^\d.]/g, ""))} /></label>
         </div>
+        {isAdmin && <label>Cost per {u.trim() || "unit"} (Rs)<input value={cpu} onChange={(e) => setCpu(e.target.value.replace(/[^\d]/g, ""))} placeholder="0" /></label>}
         <div className="hz-corow2">
           <button className="hz-ghost" onClick={onCancel}><X size={14} />Cancel</button>
-          <button className="hz-fulfill" disabled={!ok} onClick={() => onSave({ name: n.trim(), unit: u.trim(), stock: +st })}><Check size={14} />Save changes</button>
+          <button className="hz-fulfill" disabled={!ok} onClick={() => onSave({ name: n.trim(), unit: u.trim(), stock: +st, costPerUnit: isAdmin && cpu !== "" ? +cpu : null })}><Check size={14} />Save changes</button>
         </div>
       </div>
     </div>
@@ -3757,6 +4327,9 @@ function Payroll({ ctx, isAdmin, myBranch, branch }) {
   const [val, setVal] = useState(""); const [note, setNote] = useState(""); const [pm, setPm] = useState("");
   const staff = ctx.users.filter((u) => u.role !== "admin" && (isAdmin ? (branch === "all" || u.branch === branch) : u.branch === myBranch));
   const curKey = monthKey(now());
+  // Current 10th-to-10th pay cycle window, for the label.
+  const cyc = payCycleBounds(now());
+  const cycleLabel = `${new Date(cyc.start).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "Asia/Karachi" })} – ${new Date(cyc.end - DAY).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "Asia/Karachi" })}`;
   const totSal = staff.reduce((a, b) => a + (b.salary || 0), 0);
   const totAdv = staff.reduce((a, b) => a + advTotal(b), 0);
   const pendingThisMonth = staff.filter((u) => !paidMonths(u).has(curKey)).reduce((a, b) => a + (b.salary || 0), 0);
@@ -3768,7 +4341,7 @@ function Payroll({ ctx, isAdmin, myBranch, branch }) {
   const inScope = (b) => scopeB === "all" || b === scopeB;
   const salaryPaidThisMonth = staff.reduce((a, u) => a + (u.payments || []).filter((p) => p.month === curKey).reduce((x, p) => x + p.amount, 0), 0);
   const stockThisMonth = (ctx.purchases || []).filter((p) => inScope(p.branch) && isThisMonth(p.date)).reduce((a, b) => a + b.cost, 0);
-  const advThisMonth = staff.reduce((a, u) => a + (u.advances || []).filter((ad) => isThisMonth(ad.date)).reduce((x, ad) => x + ad.amount, 0), 0);
+  const advThisMonth = staff.reduce((a, u) => a + (u.advances || []).filter((ad) => inThisPayCycle(ad.date)).reduce((x, ad) => x + ad.amount, 0), 0);
   const outThisMonth = salaryPaidThisMonth + stockThisMonth + advThisMonth;
   const open = (u, mode) => { setEdit({ id: u.id, mode }); setVal(mode === "paymonth" ? String(u.salary || "") : ""); setNote(""); setPm(curKey); };
   const save = (u) => {
@@ -3789,7 +4362,7 @@ function Payroll({ ctx, isAdmin, myBranch, branch }) {
       {/* Whole-month money-out picture: salaries paid + stock bought this month.
           Gives the owner "kitni salary gayi, kitna maal pe kharch, kitna bacha". */}
       <div className="hz-card hz-outsum">
-        <div className="hz-card-h"><h3>{monthShort(curKey)} spending · {scopeLabel}</h3><span className="hz-card-sub">salary + stock this month</span></div>
+        <div className="hz-card-h"><h3>{monthShort(curKey)} spending · {scopeLabel}</h3><span className="hz-card-sub">pay cycle {cycleLabel} (10th–10th)</span></div>
         <div className="hz-outgrid">
           <div className="hz-outcell"><span className="hz-out-ic" style={{ color: "#5A9CFF" }}><Wallet size={15} /></span><div><b>{rs(salaryPaidThisMonth)}</b><span>Salary paid</span></div></div>
           <div className="hz-outcell"><span className="hz-out-ic" style={{ color: "#FFB22C" }}><Banknote size={15} /></span><div><b>{rs(advThisMonth)}</b><span>Advances given</span></div></div>
@@ -3814,7 +4387,7 @@ function Payroll({ ctx, isAdmin, myBranch, branch }) {
                so the salary still to give them this month is reduced by that.
                net = (this month's salary) − (advances taken this month),
                never below zero. */
-            const advThisMonthU = (u.advances || []).filter((a) => isThisMonth(a.date)).reduce((x, a) => x + a.amount, 0);
+            const advThisMonthU = (u.advances || []).filter((a) => inThisPayCycle(a.date)).reduce((x, a) => x + a.amount, 0);
             const paidThisMonthU = curKey && paid.has(curKey);
             const netPayable = paidThisMonthU ? 0 : Math.max(0, (u.salary || 0) - advThisMonthU);
             return (
@@ -3894,14 +4467,15 @@ function QRCodes({ ctx, isAdmin, myBranch, branch, onPreview }) {
   const sep = (u) => u.includes("?") ? "&" : "?";
   const tableLink = (b, t) => `${base}${sep(base)}b=${b}${t ? "&t=" + t : ""}`;
   const carLink = (b, s) => `${base}${sep(base)}b=${b}&m=car${s ? "&spot=" + s : ""}`;
-  const link = kind === "car" ? carLink(activeBranch, spot.trim()) : tableLink(activeBranch, table.trim());
+  const takeawayLink = (b) => `${base}${sep(base)}b=${b}&m=pickup`;
+  const link = kind === "car" ? carLink(activeBranch, spot.trim()) : kind === "takeaway" ? takeawayLink(activeBranch) : tableLink(activeBranch, table.trim());
   const qrSrc = (data, size) => `https://api.qrserver.com/v1/create-qr-code/?size=${size}x${size}&margin=10&qzone=1&data=${encodeURIComponent(data)}`;
   const copy = () => { try { navigator.clipboard.writeText(link); ctx.toast("Link copied", "#5A9CFF"); } catch (e) { ctx.toast("Copy failed — select manually", "#FF5470"); } };
-  const preview = () => kind === "car" ? onPreview(activeBranch, { kind: "car", spot: spot.trim() }) : onPreview(activeBranch, { kind: "dine", table: table.trim() });
+  const preview = () => kind === "car" ? onPreview(activeBranch, { kind: "car", spot: spot.trim() }) : kind === "takeaway" ? onPreview(activeBranch, { kind: "takeaway" }) : onPreview(activeBranch, { kind: "dine", table: table.trim() });
   const n = Math.min(12, Math.max(1, +count || 6));
   const slots = Array.from({ length: n }, (_, i) => String(i + 1));
   const slotLabel = (t) => kind === "car" ? "Car " + t : "Table " + t;
-  const subLabel = kind === "car" ? `Curbside${spot ? " · Car " + spot : ""}` : (table ? `Table ${table}` : "branch-wide");
+  const subLabel = kind === "car" ? `Curbside${spot ? " · Car " + spot : ""}` : kind === "takeaway" ? "Takeaway" : (table ? `Table ${table}` : "branch-wide");
   /* Printing QR stickers is a completely different job from receipts — these
      go on a normal A4/Letter printer (to laminate or cut out and stick on a
      table/parking spot), not the POS roll printer, so this opens its own
@@ -3925,15 +4499,16 @@ function QRCodes({ ctx, isAdmin, myBranch, branch, onPreview }) {
     if (win.document.readyState === "complete") setTimeout(run, 150);
     else win.onload = () => setTimeout(run, 150);
   };
-  const printOne = () => printQR([{ label: kind === "car" ? "Curbside" : (table ? "Table " + table : branchName(activeBranch)), src: qrSrc(link, 400), note: subLabel }], "QR Code");
+  const printOne = () => printQR([{ label: kind === "car" ? "Curbside" : kind === "takeaway" ? "Takeaway" : (table ? "Table " + table : branchName(activeBranch)), src: qrSrc(link, 400), note: subLabel }], "QR Code");
   const printAll = () => printQR(slots.map((t) => ({ label: slotLabel(t), src: qrSrc(kind === "car" ? carLink(activeBranch, t) : tableLink(activeBranch, t), 400) })), `${kind === "car" ? "Car" : "Table"} QR Codes — ${branchName(activeBranch)}`);
   return (
     <>
       <div className="hz-qrhead"><QrCode size={15} /><div><b>Scan-to-order QR codes<InfoTip label="How scan-to-order works">A separate QR for every table (dine-in) or car (curbside).<br /><br />Scanning opens that branch's order page with the {kind === "car" ? "car order" : "table"} already set, and the order then shows against that {kind === "car" ? "car" : "table"} for Admin and Manager.</InfoTip></b><span>Generate a QR for each table or parking spot.</span></div></div>
 
-      <div className="hz-segt wide" style={{ maxWidth: 360, marginBottom: 14 }}>
+      <div className="hz-segt wide" style={{ maxWidth: 480, marginBottom: 14 }}>
         <button className={kind === "table" ? "on" : ""} onClick={() => { setKind("table"); setImgErr(false); }}><QrCode size={14} />Table QR</button>
         <button className={kind === "car" ? "on" : ""} onClick={() => { setKind("car"); setImgErr(false); }}><Car size={14} />Car QR</button>
+        <button className={kind === "takeaway" ? "on" : ""} onClick={() => { setKind("takeaway"); setImgErr(false); }}><ShoppingBag size={14} />Takeaway QR</button>
       </div>
 
       <div className="hz-staffgrid">
@@ -3945,10 +4520,12 @@ function QRCodes({ ctx, isAdmin, myBranch, branch, onPreview }) {
           <div className="hz-form">
             <label><span><Navigation size={12} /> App link (where the QR points)</span><input value={base} onChange={(e) => { setBase(e.target.value); setImgErr(false); }} placeholder="https://your-app-url" /></label>
 
-            {scope === "all" && <label>Branch<div className="hz-segt sm" style={{ margin: 0 }}>{BRANCHES.map((b) => <button key={b.id} className={qbranch === b.id ? "on" : ""} onClick={() => { setQbranch(b.id); setImgErr(false); }}>{b.name}</button>)}</div></label>}
+            {scope === "all" && <label>Branch<div className="hz-segt sm" style={{ margin: 0 }}>{PUBLIC_BRANCHES.map((b) => <button key={b.id} className={qbranch === b.id ? "on" : ""} onClick={() => { setQbranch(b.id); setImgErr(false); }}>{b.name}</button>)}</div></label>}
             {kind === "table"
               ? <label>Table number (optional)<input value={table} onChange={(e) => { setTable(e.target.value.replace(/[^\dA-Za-z-]/g, "")); setImgErr(false); }} placeholder="e.g. 1  (blank = branch-wide)" /></label>
-              : <label>Parking spot / lane (optional)<input value={spot} onChange={(e) => { setSpot(e.target.value.replace(/[^\dA-Za-z-]/g, "")); setImgErr(false); }} placeholder="e.g. P5  (blank = any spot)" /></label>}
+              : kind === "car"
+              ? <label>Parking spot / lane (optional)<input value={spot} onChange={(e) => { setSpot(e.target.value.replace(/[^\dA-Za-z-]/g, "")); setImgErr(false); }} placeholder="e.g. P5  (blank = any spot)" /></label>
+              : <div className="hz-qr-tanote"><ShoppingBag size={13} />One QR for takeaway — customers scan, order, and collect at the counter. No table or spot needed.</div>}
           </div>
         </div>
         <div className="hz-card hz-qrprev">
@@ -3968,7 +4545,7 @@ function QRCodes({ ctx, isAdmin, myBranch, branch, onPreview }) {
         </div>
       </div>
 
-      <div className="hz-card" style={{ marginTop: 14 }}>
+      {kind !== "takeaway" && <div className="hz-card" style={{ marginTop: 14 }}>
         <div className="hz-card-h"><h3>Quick {kind === "car" ? "car-spot" : "table"} QR codes · {branchName(activeBranch)}</h3>
           <span className="hz-card-sub">{kind === "car" ? "spots" : "tables"}&nbsp;<input className="hz-countin" value={count} onChange={(e) => setCount(e.target.value.replace(/[^\d]/g, ""))} />&nbsp;<button className="hz-mini" title="Print all" onClick={printAll}><Receipt size={13} /></button></span></div>
         <div className="hz-qrgrid">
@@ -3982,7 +4559,7 @@ function QRCodes({ ctx, isAdmin, myBranch, branch, onPreview }) {
             );
           })}
         </div>
-      </div>
+      </div>}
     </>
   );
 }
@@ -4166,9 +4743,10 @@ function PrintModal({ order: o, ctx, onClose }) {
           </tbody></table>
           <div className="hz-rc-hr" />
           <div className="hz-rc-row"><span>Subtotal</span><b>{rs(subtotal)}</b></div>
+          {o.discAmt > 0 && <div className="hz-rc-row"><span>{o.discLabel || "Discount"} ({o.discPercent}% off)</span><b>− {rs(o.discAmt)}</b></div>}
           {fee > 0 && <div className="hz-rc-row"><span>Delivery fee</span><b>{rs(fee)}</b></div>}
           {tax > 0 && <div className="hz-rc-row"><span>Sales tax ({Math.round(tRate * 100)}%)</span><b>{rs(tax)}</b></div>}
-          <div className="hz-rc-row total"><span>TOTAL</span><b>{rs(subtotal + fee + tax)}</b></div>
+          <div className="hz-rc-row total"><span>TOTAL</span><b>{rs(subtotal + fee + tax - (o.discAmt || 0))}</b></div>
           <div className="hz-rc-row"><span>Payment</span><b>{(o.payMethod === "card" ? "CARD/ONLINE · " : o.payMethod ? "CASH · " : "") + (o.payment === "paid" ? "PAID" : o.payment === "pending" ? "PENDING VERIFICATION" : "UNPAID")}</b></div>
           <div className="hz-rc-hr" />
           <div className="hz-rc-foot">Thank you for choosing De-Hunza Sizzle!<br />Chinese &amp; Fast Food · Islamabad<br />Ph: {RESTAURANT_PHONE}</div>
@@ -4315,6 +4893,7 @@ const CSS = `
 .hz-no-sum b{font-size:17px;font-weight:800;color:var(--ember);}
 .hz button.hz-no-place,.hz-no-place{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;box-sizing:border-box;padding:14px;border-radius:11px;background:#FF6B2C;background-image:linear-gradient(135deg,#FF6B2C,#FFB22C);color:#fff;font-weight:800;font-size:14px;border:none;cursor:pointer;}
 .hz-no-place:disabled{opacity:.5;cursor:not-allowed;}
+.hz-no-note{background:color-mix(in srgb,#FF5470 14%,transparent);border:1px solid color-mix(in srgb,#FF5470 40%,transparent);color:#FF5470;font-size:12.5px;font-weight:600;padding:8px 12px;border-radius:9px;margin-bottom:10px;text-align:center;}
 .hz-additems{margin-top:10px;background:var(--surface2);border:1px solid var(--border);border-radius:12px;padding:10px;}
 .hz-editorder-open{margin-top:8px;}
 .hz-editorder-btn{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:#5A9CFF;background:color-mix(in srgb,#5A9CFF 12%,transparent);border:1px solid color-mix(in srgb,#5A9CFF 30%,transparent);padding:7px 13px;border-radius:9px;cursor:pointer;}
@@ -4685,7 +5264,91 @@ const CSS = `
 .hz-closedpill{font-size:10px;font-weight:700;color:var(--rose);background:color-mix(in srgb,var(--rose) 14%,transparent);padding:3px 9px;border-radius:99px;text-transform:uppercase;}
 .hz-hbranch.closed{opacity:.72;}
 .hz-branchstatus{display:flex;align-items:center;gap:14px;flex-wrap:wrap;background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:12px 15px;margin-bottom:14px;}
+.hz-tablebadge{display:inline-flex;align-items:center;gap:5px;font-size:14px;font-weight:800;padding:4px 12px;border-radius:8px;background:linear-gradient(135deg,#FF6B2C,#FFB22C);color:#fff;letter-spacing:.02em;box-shadow:0 3px 10px -4px rgba(255,107,44,.6);}
+/* ---- Order view toggle (Cards / Table) ---- */
+.hz-viewtoggle{display:inline-flex;background:var(--surface2);border:1px solid var(--border);border-radius:10px;padding:3px;gap:2px;}
+.hz-qr-tanote{display:flex;align-items:flex-start;gap:8px;font-size:12.5px;color:var(--muted);background:var(--surface2);border:1px solid var(--border);border-radius:9px;padding:10px 12px;line-height:1.4;}
+.hz-itemperiods{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;}
+.hz-mssale{margin-bottom:14px;}
+.hz-mssale-toggle{display:inline-flex;align-items:center;gap:8px;padding:10px 16px;border-radius:11px;background:var(--surface2);border:1px dashed color-mix(in srgb,#29D3A6 50%,transparent);color:#29D3A6;font-size:13px;font-weight:700;cursor:pointer;}
+.hz-mssale-toggle span{color:var(--muted);font-weight:500;font-size:11.5px;}
+.hz-mssale-form{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end;margin-top:12px;padding:14px;background:var(--surface);border:1px solid var(--border);border-radius:12px;}
+.hz-mssale-form label{display:flex;flex-direction:column;gap:5px;}
+.hz-mssale-form label>span{font-size:11.5px;font-weight:600;color:var(--muted);}
+.hz-mssale-form input{padding:9px 11px;border-radius:9px;background:var(--surface2);border:1px solid var(--border);color:var(--text);font-size:13px;outline:none;}
+.hz-mssale-add{display:inline-flex;align-items:center;gap:6px;padding:10px 16px;border-radius:9px;background:linear-gradient(135deg,#29D3A6,#2ED59B);border:none;color:#04372a;font-size:13px;font-weight:800;cursor:pointer;}
+.hz-mssale-add:disabled{opacity:.5;cursor:not-allowed;}
+.hz-mslist{margin-top:14px;background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:12px 14px;}
+.hz-mslist-h{font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.5px;color:var(--muted);margin-bottom:10px;}
+.hz-msrow{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid var(--border);}
+.hz-msrow:first-of-type{border-top:none;}
+.hz-msrow-date{font-size:12.5px;color:var(--text);flex:1;}
+.hz-msrow-amt{font-size:14px;font-weight:800;font-family:'Consolas',monospace;color:#29D3A6;}
+.hz-msrow.editing{gap:8px;flex-wrap:wrap;}
+.hz-msrow.editing input[type=date]{padding:7px 10px;border-radius:8px;background:var(--surface2);border:1px solid var(--border);color:var(--text);font-size:12.5px;}
+.hz-sf-item select{width:100%;padding:9px 11px;border-radius:9px;background:var(--surface2);border:1px solid var(--border);color:var(--text);font-size:13px;outline:none;cursor:pointer;}
+.hz-sf-custom{display:flex;gap:6px;align-items:center;}
+.hz-sf-custom input{flex:1;}
+.hz-sf-back{width:34px;height:34px;flex:none;border-radius:8px;background:var(--surface2);border:1px solid var(--border);color:var(--muted);cursor:pointer;display:grid;place-items:center;}
+/* ---- Payment pending / to-collect box ---- */
+.hz-tocollect{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:14px;padding:14px 18px;border-radius:14px;background:linear-gradient(135deg,color-mix(in srgb,#FFB22C 18%,transparent),color-mix(in srgb,#FF6B2C 12%,transparent));border:1px solid color-mix(in srgb,#FFB22C 45%,transparent);}
+.hz-tocollect-l{display:flex;align-items:center;gap:12px;}
+.hz-tocollect-ic{width:38px;height:38px;border-radius:10px;display:grid;place-items:center;background:linear-gradient(135deg,#FFB22C,#FF6B2C);color:#fff;box-shadow:0 4px 12px -4px rgba(255,107,44,.5);}
+.hz-tocollect-lbl{font-size:13px;font-weight:800;color:var(--text);}
+.hz-tocollect-sub{font-size:12px;color:var(--muted);margin-top:1px;}
+.hz-tocollect-amt{font-size:24px;font-weight:800;color:#E8890C;font-family:'Consolas',monospace;letter-spacing:-.5px;}
+[data-theme="dark"] .hz-tocollect-amt{color:#FFB22C;}
+.hz-viewtoggle button{display:inline-flex;align-items:center;gap:5px;padding:6px 13px;border-radius:8px;background:none;border:none;color:var(--muted);font-size:12px;font-weight:700;cursor:pointer;}
+.hz-viewtoggle button.on{background:var(--ember);color:#fff;}
+/* ---- Order table view ---- */
+.hz-otable-wrap{overflow-x:auto;border:1px solid var(--border);border-radius:12px;margin-bottom:8px;}
+.hz-otable{width:100%;border-collapse:collapse;}
+.hz-otable thead th{background:var(--surface2);text-align:left;padding:9px 12px;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:var(--muted);white-space:nowrap;}
+.hz-otable tbody td{padding:10px 12px;border-top:1px solid var(--border);font-size:13px;vertical-align:middle;}
+.hz-otr{cursor:pointer;transition:.1s;}
+.hz-otr:hover td{background:var(--surface2);}
+.hz-otr.isnew td{background:rgba(255,107,44,.06);}
+.hz-otr.isdone td{opacity:.6;}
+.hz-otr.exp td{background:var(--surface2);}
+.hz-otr.flash td{animation:flash 1.1s ease-out;}
+.hz-otr-chev{display:inline-flex;color:var(--muted);margin-right:5px;transition:.15s;vertical-align:middle;}
+.hz-otr-chev.open{transform:rotate(90deg);color:var(--ember);}
+.hz-otr-num{font-size:14px;font-weight:800;font-family:'Consolas',monospace;}
+.hz-otr-items{color:var(--muted);font-size:12px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.hz-otr-disc{color:#29D3A6;font-size:11px;font-weight:700;}
+.hz-otr-acts{display:flex;gap:6px;align-items:center;}
+.hz-stagebtn{font-size:12px;font-weight:800;padding:7px 13px;border-radius:8px;border:none;cursor:pointer;color:#fff;white-space:nowrap;min-width:96px;}
+.hz-stagebtn.stg-new{background:var(--ember);}
+.hz-stagebtn.stg-preparing{background:#FFB22C;color:#3a2a00;}
+.hz-stagebtn.stg-ready{background:#29D3A6;color:#04372a;}
+.hz-stagedone{font-size:12px;color:var(--muted);font-weight:600;min-width:96px;display:inline-block;}
+.hz-otr-detail td{padding:0 !important;background:var(--surface2);}
+.hz-otr-panel{padding:14px 16px;border-top:2px solid var(--ember);}
+.hz-otr-meta{display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:12px;color:var(--muted);margin-bottom:12px;}
+.hz-otr-meta span{display:inline-flex;align-items:center;gap:5px;}
+.hz-otr-quickacts{display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin-bottom:12px;}
+@media(max-width:760px){.hz-hide-sm{display:none;}.hz-otable tbody td{padding:9px 8px;}}
+.hz-tablebadge.type-dinein{background:linear-gradient(135deg,#FF6B2C,#FFB22C);box-shadow:0 3px 10px -4px rgba(255,107,44,.6);}
+.hz-tablebadge.type-carhop{background:linear-gradient(135deg,#5A9CFF,#38B2FF);box-shadow:0 3px 10px -4px rgba(90,156,255,.6);}
+.hz-tablebadge.type-takeaway{background:linear-gradient(135deg,#29D3A6,#2ED59B);box-shadow:0 3px 10px -4px rgba(41,211,166,.6);}
+.hz-tablebadge.type-delivery{background:linear-gradient(135deg,#9B8CFF,#A855F7);box-shadow:0 3px 10px -4px rgba(155,140,255,.6);}
 .hz-hourswrap{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:14px 15px;margin-bottom:14px;}
+.hz-discrow{display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap;margin-top:12px;}
+.hz-disc-toggle{display:inline-flex;align-items:center;gap:8px;padding:9px 14px;border-radius:99px;background:var(--surface2);border:1px solid var(--border);color:var(--muted);font-weight:800;font-size:12px;cursor:pointer;}
+.hz-disc-toggle.on{background:color-mix(in srgb,#29D3A6 16%,transparent);border-color:color-mix(in srgb,#29D3A6 45%,transparent);color:#0c6b52;}
+[data-theme="dark"] .hz-disc-toggle.on{color:#5ff0c8;}
+.hz-disc-knob{width:12px;height:12px;border-radius:50%;background:var(--muted);}
+.hz-disc-toggle.on .hz-disc-knob{background:#29D3A6;}
+.hz-disc-field{display:flex;flex-direction:column;gap:5px;}
+.hz-disc-field.grow{flex:1;min-width:140px;}
+.hz-disc-field label{font-size:11.5px;font-weight:600;color:var(--muted);}
+.hz-disc-field input{padding:8px 11px;border-radius:9px;background:var(--surface2);border:1px solid var(--border);color:var(--text);font-size:13px;outline:none;}
+.hz-disc-pct{display:flex;align-items:center;gap:4px;background:var(--surface2);border:1px solid var(--border);border-radius:9px;padding:3px;}
+.hz-disc-pct button{width:30px;height:30px;border-radius:7px;background:var(--surface);border:1px solid var(--border);color:var(--text);font-size:16px;font-weight:700;cursor:pointer;}
+.hz-disc-pct button:disabled{opacity:.4;cursor:not-allowed;}
+.hz-disc-pct b{min-width:48px;text-align:center;font-size:14px;font-weight:800;color:var(--ember);}
+.hz-disc-note{display:flex;align-items:center;gap:7px;margin-top:11px;font-size:12px;color:#29D3A6;background:color-mix(in srgb,#29D3A6 10%,transparent);padding:8px 12px;border-radius:9px;}
+.hz-cosum-line.disc span,.hz-cosum-line.disc b,.hz-track-sumrow.disc span,.hz-track-sumrow.disc{color:#29D3A6 !important;font-weight:700;}
 .hz-hoursrows{margin-top:10px;display:flex;flex-direction:column;gap:10px;}
 .hz-hoursrow{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 12px;background:var(--surface2);border:1px solid var(--border);border-radius:11px;}
 .hz-hoursrow>b{min-width:90px;}
@@ -5100,8 +5763,7 @@ a.hz-hbranch-addr:hover{color:var(--ember);}
 
 /* ---------------- Inventory layout (fixed alignment) ---------------- */
 /* Wide list on the left, narrow purchases panel on the right. */
-.hz-invlayout{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:14px;align-items:start;}
-@media(max-width:1000px){.hz-invlayout{grid-template-columns:1fr;}}
+.hz-invlayout{display:flex;flex-direction:column;gap:14px;max-width:760px;margin:0 auto;}
 .hz-invlayout>.hz-card{min-width:0;}
 
 /* Add / restock form — labelled grid so nothing gets clipped. */
@@ -5187,6 +5849,21 @@ a.hz-hbranch-addr:hover{color:var(--ember);}
 }
 
 /* Stock list — one clear row per item. */
+.hz-buyrow.editing{flex-wrap:wrap;gap:8px;align-items:flex-end;background:var(--surface2);padding:10px;border-radius:9px;}
+.hz-buyitem-ed{font-weight:700;font-size:13px;flex-basis:100%;}
+.hz-ent-f{display:flex;flex-direction:column;gap:3px;}
+.hz-ent-f label{font-size:10.5px;color:var(--muted);font-weight:600;}
+.hz-ent-f input{width:80px;padding:6px 9px;border-radius:7px;background:var(--surface);border:1px solid var(--border);color:var(--text);font-size:12.5px;outline:none;}
+.hz-ent-f input[type=date]{width:130px;}
+.hz-camein-total{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;padding:11px 15px;border-radius:11px;background:linear-gradient(135deg,color-mix(in srgb,#29D3A6 14%,transparent),color-mix(in srgb,#5A9CFF 10%,transparent));border:1px solid color-mix(in srgb,#29D3A6 35%,transparent);}
+.hz-camein-total span{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;color:var(--muted);}
+.hz-camein-total b{font-size:15px;font-weight:800;color:#29D3A6;font-family:'Consolas',monospace;}
+.hz-camein-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;}
+.hz-camein-card{background:var(--surface2);border:1px solid var(--border);border-radius:12px;padding:12px 14px;}
+.hz-camein-name{font-size:13px;font-weight:700;color:var(--text);margin-bottom:6px;}
+.hz-camein-qty{font-size:19px;font-weight:800;color:var(--ember);font-family:'Consolas',monospace;}
+.hz-camein-qty span{font-size:12px;font-weight:600;color:var(--muted);}
+.hz-camein-cost{font-size:12px;font-weight:700;color:#29D3A6;margin-top:4px;}
 .hz-invgrid{display:flex;flex-direction:column;gap:4px;}
 .hz-invrow{display:flex;align-items:center;gap:12px;padding:11px 12px;border-radius:11px;border:1px solid transparent;transition:.15s;}
 .hz-invrow:hover{background:var(--surface2);border-color:var(--border);}
