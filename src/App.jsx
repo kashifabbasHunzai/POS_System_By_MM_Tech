@@ -30,7 +30,16 @@ const sanitize = (obj) => JSON.parse(JSON.stringify(obj));
    in the database, so the user's own dish photos survive a refresh. We only
    strip genuinely large data-URLs (> ~60 KB), which are the un-compressed
    full-size originals that would blow past Firestore's 1 MB document limit. */
-const isHeavyImg = (v) => typeof v === "string" && v.startsWith("data:") && v.length > 60000;
+/* Any inline base64 image is stripped before the menu is saved to Firestore.
+   The old threshold (>60000 chars) let smaller images (40–55 KB) through, so
+   over months the single meta document filled up with menu images and crept
+   toward Firestore's 1 MB per-document limit. Once near the limit, saving a new
+   purchase (e.g. December stock) pushed the doc over and the whole write was
+   REJECTED — which is why new entries vanished on reload and the "couldn't save"
+   warning appeared. Images are never needed in the DB: restoreMenuImages() puts
+   them back from SEED_MENU on load, so stripping every inline image keeps the
+   meta doc small and saves reliable, for years. */
+const isHeavyImg = (v) => typeof v === "string" && v.startsWith("data:");
 const stripMenuImages = (menu) => (menu || []).map((m) => {
   const out = { ...m };
   if (isHeavyImg(out.img)) delete out.img;      // don't persist inline base64
@@ -755,7 +764,13 @@ export default function App() {
        immediately, with no refresh. */
     authReady.then(() => {
       if (cancelled) return;
-    const unsubOrders = onSnapshot(collection(db, "orders"), { includeMetadataChanges: true }, (snap) => {
+    /* Load only the most recent 500 orders, newest first. The app used to load
+       EVERY order from day one on every page load — and each online order can
+       carry a payment-screenshot image — so after a few months that was a large,
+       slow download and it ate into Firestore's daily read quota. 500 covers all
+       live/active work and recent history; older orders stay safely in the
+       database and are still counted in Reports' date-filtered views. */
+    const unsubOrders = onSnapshot(query(collection(db, "orders"), orderBy("q", "desc"), limit(500)), { includeMetadataChanges: true }, (snap) => {
       /* Firestore serves a cached snapshot first (instant but possibly stale —
          this caused the brief flash of old numbers like "73 dishes" on load),
          then the fresh server snapshot. On the very FIRST delivery we skip the
@@ -870,8 +885,38 @@ export default function App() {
     if (JSON.stringify(metaForWrite(current)) === JSON.stringify({ ...metaForWrite(remoteSubset) })) return;
     // Keep the stored snapshot in sync (preserve wentLive so we never lose it).
     remoteMetaRef.current = { ...remote, ...current };
-    setDoc(doc(db, "hunza", "meta"), sanitize(metaForWrite(current)), { merge: true }).catch((e) => console.error("Firestore meta write failed", e));
+    /* Persist meta (menu/inventory/purchases/etc.). If the save fails — e.g. a
+       dropped connection — we DON'T want it to fail silently, because that looked
+       like "I added stock and later it was gone". We retry once after a moment,
+       and if it still fails we tell the user so they can re-check their internet
+       and try again rather than losing the entry without knowing. */
+    const writeMeta = (attempt) => setDoc(doc(db, "hunza", "meta"), sanitize(metaForWrite(current)), { merge: true })
+      .catch((e) => {
+        console.error(`Firestore meta write failed (attempt ${attempt})`, e);
+        if (attempt < 2) { setTimeout(() => writeMeta(attempt + 1), 1500); }
+        else { try { toast("Couldn't save the latest change — check your internet and try again.", "#FF5470"); } catch (_) {} }
+      });
+    writeMeta(1);
   }, [menu, inventory, purchases, requests, branchOpen, hours, branchHidden, discount]);
+
+  /* One-time compaction: if the meta doc on the server still holds inline menu
+     images from older versions (the bloat that pushed it toward the 1 MB limit),
+     rewrite the menu once with images stripped so the document shrinks right away
+     — without waiting for the next edit. Runs a single time per load, only when
+     bloat is actually present, and only shrinks the doc (safe for live data). */
+  const compactedRef = useRef(false);
+  useEffect(() => {
+    if (!FIREBASE_READY || compactedRef.current || !metaLoadedRef.current) return;
+    const d = remoteMetaRef.current;
+    if (!d || !Array.isArray(d.menu)) return;
+    const hasInlineImg = d.menu.some((m) => isHeavyImg(m.img));
+    if (!hasInlineImg) { compactedRef.current = true; return; }
+    compactedRef.current = true;
+    const slimMenu = stripMenuImages(d.menu);
+    setDoc(doc(db, "hunza", "meta"), sanitize({ menu: slimMenu, menuVersion: MENU_VERSION }), { merge: true })
+      .then(() => { remoteMetaRef.current = { ...remoteMetaRef.current, menu: slimMenu }; console.log("meta compacted: menu images removed from DB"); })
+      .catch((e) => console.error("meta compaction failed (will compact on next save)", e));
+  }, [tick, online]);
 
   /* On load, work out where the visitor should land:
      - `?b=<branch>&t=<table>` (or `&m=car`) → a scanned QR: open the order page
@@ -1548,7 +1593,7 @@ export default function App() {
     const m = {}; a.forEach((o, i) => (m[o.id] = i + 1)); return m;
   }, [orders]);
 
-  const ctx = { orders, queue, users, inventory, requests, menu, branchWaiters, lightestWaiter, branchRiders, lightestRider, activeCount, doneCountToday, myName: session ? session.name : "Staff",
+  const ctx = { orders, queue, users, inventory, requests, menu, online, branchWaiters, lightestWaiter, branchRiders, lightestRider, activeCount, doneCountToday, myName: session ? session.name : "Staff",
     setStatus, markServed, markPreparing, markReady, riderStep, notifs, cancel, togglePriority, setDeliveryFee, attachPayment, setPaid, setUnpaid, addOrder, addItemsToOrder, clearUnprinted, editOrder, addUser, toggleUser, deleteUser,
     setSalary, addAdvance, paySalary, unpaySalary, addStock, restock, buyStock, purchases, addRequest, fulfillRequest, rejectRequest,
     addMenuItem, toggleMenuItem, toggleMenuBranch, deleteMenuItem, updateMenuItem, updateUser, updateInventory, deleteInventory, branchOpen, toggleBranch, hours, setHours, branchIsOpen, branchHidden, toggleBranchHidden, branchIsHidden, discount, setDiscount, addManualSale, editManualSale, setItemCost, deletePurchase, editPurchase,
@@ -1644,7 +1689,7 @@ export default function App() {
           ? <OrderFlow ctx={ctx} dark={dark} setDark={setDark} onHome={() => setPage("home")} onStaff={() => setPage("staff")} />
           : page === "staff"
             ? <Login onLogin={setSession} dark={dark} setDark={setDark} users={users} usersReady={usersReady} onHome={() => setPage("home")} onOrder={() => setPage("order")} />
-            : <HomePage menu={menu} dark={dark} setDark={setDark} branchOpen={branchOpen} hours={hours} branchIsOpen={branchIsOpen} branchIsHidden={branchIsHidden} onOrder={() => setPage("order")} onStaff={() => setPage("staff")} />}
+            : <HomePage menu={menu} online={online} dark={dark} setDark={setDark} branchOpen={branchOpen} hours={hours} branchIsOpen={branchIsOpen} branchIsHidden={branchIsHidden} onOrder={() => setPage("order")} onStaff={() => setPage("staff")} />}
         <Toasts toasts={toasts} />
       </div>
     );
@@ -1696,7 +1741,7 @@ export default function App() {
    Everything a customer sees. There is deliberately NO visible link to
    the staff login here — staff reach it via `?staff=1` / `#staff`, or by
    tapping the logo 5 times (a quiet shortcut for the team).          */
-function HomePage({ menu, dark, setDark, branchOpen, hours, branchIsOpen, branchIsHidden, onOrder, onStaff }) {
+function HomePage({ menu, online, dark, setDark, branchOpen, hours, branchIsOpen, branchIsHidden, onOrder, onStaff }) {
   // Hidden staff shortcut: 5 quick taps on the logo opens the staff login.
   const taps = useRef({ n: 0, t: 0 });
   const secretTap = () => {
@@ -1704,7 +1749,11 @@ function HomePage({ menu, dark, setDark, branchOpen, hours, branchIsOpen, branch
     taps.current = { n: t - taps.current.t < 900 ? taps.current.n + 1 : 1, t };
     if (taps.current.n >= 5) { taps.current = { n: 0, t: 0 }; onStaff(); }
   };
-  const popular = menu.filter((m) => m.available && (m.badge === "Popular" || m.badge === "Spicy")).slice(0, 4);
+  /* Only show menu-derived bits (popular dishes, dish count) once the real menu
+     has loaded from the database. Before that, `menu` is the built-in seed, which
+     is why the home page used to flash the old "73 dishes" for a moment. */
+  const menuReady = online || !FIREBASE_READY;
+  const popular = menuReady ? menu.filter((m) => m.available && (m.badge === "Popular" || m.badge === "Spicy")).slice(0, 4) : [];
   const feats = [
     { icon: Bike, t: "Fast delivery", s: "~30 min to your door" },
     { icon: Flame, t: "Wok-fired fresh", s: "Cooked to order, never sitting" },
@@ -1732,7 +1781,7 @@ function HomePage({ menu, dark, setDark, branchOpen, hours, branchIsOpen, branch
           <div className="hz-hcta">
             <button className="hz-cta lg" onClick={onOrder}><ShoppingBag size={17} />Order Online<ArrowRight size={16} /></button>
           </div>
-          <div className="hz-hstats"><div><b>2</b><span>Branches</span></div><div><b>{menu.length}+</b><span>Dishes</span></div><div><b>~30<small>m</small></b><span>Delivery</span></div></div>
+          <div className="hz-hstats"><div><b>2</b><span>Branches</span></div><div><b>{menuReady ? menu.length + "+" : "…"}</b><span>Dishes</span></div><div><b>~30<small>m</small></b><span>Delivery</span></div></div>
         </div>
         <div className="hz-hhero-art"><span>🍜</span><span>🍔</span><span>🍕</span><span>🍗</span><span>🍟</span></div>
       </section>
@@ -2638,7 +2687,9 @@ function OrderFlow({ ctx, dark, setDark, onHome, onStaff, entry }) {
             {mode === "car" && <div className="hz-branchnote"><Car size={12} />Curbside<InfoTip label="About curbside orders">We'll ask for your vehicle number and parking spot at checkout, so the team can bring your order straight to your car.</InfoTip></div>}
           </div>
         )}
-        {closed
+        {!ctx.online
+          ? <div className="hz-closedbox"><Store size={30} /><h3>Loading menu…</h3><p>Fetching the latest menu — just a moment.</p></div>
+          : closed
           ? <div className="hz-closedbox"><Store size={30} /><h3>{branchName(branch)} is currently closed</h3><p>This branch is not accepting orders right now. {dine ? "Please try again later." : "Please pick the other branch or try again later."}</p>{!dine && <button className="hz-ghost" onClick={() => setSetupOpen(true)}>Change branch</button>}</div>
           : <MenuBrowser cats={cats} cat={cat} setCat={setCat} q={q} setQ={setQ} shown={shown} cart={cart} add={add} sub={sub} />}
       </div>
@@ -3887,21 +3938,25 @@ function Inventory({ ctx, branch, isAdmin }) {
   // Editing a stock entry (row in the Stock entries list)
   const [entEdit, setEntEdit] = useState(null);   // purchase id being edited
   const [entQty, setEntQty] = useState(""); const [entCost, setEntCost] = useState(""); const [entDate, setEntDate] = useState("");
-  /* Month picker for the "what came in" dashboard. Value is a YYYY-M key, or
-     "all" for everything. Defaults to the current month. */
-  const nowD = new Date();
-  const [invMonth, setInvMonth] = useState(`${nowD.getFullYear()}-${nowD.getMonth()}`);
-  // Build the list of months that actually have purchases, newest first.
+  /* Month picker for the "what came in" dashboard. The key is the app-wide
+     "YYYY-MM" month key (1-indexed, zero-padded) — the SAME format used
+     everywhere else (monthKey/monthShort). The old code used a 0-indexed,
+     un-padded "YYYY-M" key with a broken sort comparator, which mis-ordered
+     months across a year boundary (Dec appearing before/after Nov wrongly) and
+     could make a month hard to find. Using the standard key fixes ordering and
+     makes it correct for every month of every year. "all" means everything. */
+  const [invMonth, setInvMonth] = useState(monthKey(now()));
   const invMonthOpts = useMemo(() => {
     const set = new Set();
-    purchases.forEach((p) => { const d = new Date(p.date); set.add(`${d.getFullYear()}-${d.getMonth()}`); });
-    set.add(`${nowD.getFullYear()}-${nowD.getMonth()}`); // always include current month
-    return [...set].sort((a, b) => { const [ay, am] = a.split("-").map(Number), [by, bm] = b.split("-").map(Number); return by - bm === 0 ? bm - am : by - ay; });
+    purchases.forEach((p) => set.add(monthKey(p.date)));
+    set.add(monthKey(now()));   // always include the current month, even with no purchases yet
+    // "YYYY-MM" strings sort chronologically as text, so newest-first is just a
+    // reverse string sort — correct forever, across any year boundary.
+    return [...set].sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
   }, [purchases]);
-  const MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-  const monthLabel = (key) => { if (key === "all") return "All time"; const [y, m] = key.split("-").map(Number); return `${MONTHS_SHORT[m]} ${y}`; };
+  const monthLabel = (key) => key === "all" ? "All time" : `${monthShort(key)} ${key.split("-")[0]}`;
   // Purchases in the selected month, summed per item → "Eggs · 25 dozens · Rs 5,000".
-  const purchInMonth = purchases.filter((p) => { if (invMonth === "all") return true; const d = new Date(p.date); return `${d.getFullYear()}-${d.getMonth()}` === invMonth; });
+  const purchInMonth = purchases.filter((p) => invMonth === "all" ? true : monthKey(p.date) === invMonth);
   const cameInByItem = useMemo(() => {
     const map = {};
     // Exclude cost-only adjustment records (costEdit) — they aren't real stock-ins.
