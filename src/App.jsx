@@ -9,7 +9,7 @@ import {
   Building2, Navigation, ShoppingCart, BarChart3, TrendingUp, Boxes, Calendar, Pencil, Info, Wifi, WifiOff,
 } from "lucide-react";
 import { db, FIREBASE_READY, authReady } from "./firebase";
-import { doc, collection, getDoc, getDocs, setDoc, updateDoc, deleteDoc, deleteField, onSnapshot, writeBatch, runTransaction, query, orderBy, limit, startAfter } from "firebase/firestore";
+import { doc, collection, getDoc, getDocs, setDoc, updateDoc, deleteDoc, deleteField, onSnapshot, writeBatch, runTransaction, query, where, orderBy, limit, startAfter } from "firebase/firestore";
 
 // Firestore rejects `undefined` field values outright (throws synchronously).
 // Several order fields are intentionally undefined (e.g. `table` on a delivery
@@ -670,11 +670,6 @@ export default function App() {
   /* Admin-uploaded menu images, kept in their own "menuimages" collection (id → base64)
      so they survive even though the meta doc itself never stores images. */
   const [menuImgs, setMenuImgs] = useState({});
-  /* How many orders the live listener loads. "recent" (last 500) keeps customer and
-     floor-staff screens light and fast; "all" loads the FULL history and is switched
-     on for admin/manager once payment proofs have been moved out of the order docs,
-     so the monthly Reports and yearly totals are complete again. */
-  const [ordersScope, setOrdersScope] = useState("recent");
   const [branchOpen, setBranchOpen] = useState({ g91: true, i8: true });
   const [branchHidden, setBranchHidden] = useState({ g91: false, i8: false });
   /* Global promotional discount shown on every bill. `on` toggles it; `percent`
@@ -738,8 +733,8 @@ export default function App() {
   const remoteMetaRef = useRef(null);
   const metaLoadedRef = useRef(false);   // true once the server's meta doc has arrived — writes are gated on this
   const menuImgWrittenRef = useRef({});  // ids whose image we've already saved to the menuimages collection (avoids re-writing)
-  const proofMigrateRef = useRef(false); // guards the one-time move of old inline payment proofs out of order docs
-  const loadAllRef = useRef(false);      // true once the orders listener has been switched to load the FULL history
+  const proofMigrateRef = useRef(false); // guards the background move of inline payment proofs out of order docs
+  const rangeCacheRef = useRef({});      // memoises on-demand history fetches (key "start-end" → orders) for the session
 
   // Seed Firestore once (first device ever to connect) so every later
   // device — instead of generating its own random demo history — reads
@@ -884,17 +879,22 @@ export default function App() {
     return () => { cancelled = true; unsubs.forEach((u) => { try { u(); } catch (_) {} }); };
   }, []);
 
-  /* Orders listener — in its OWN effect so it can switch window without tearing
-     down the others. "recent" = last 500 (fast, for the floor and customers);
-     "all" = the whole history (for admin/manager Reports), switched on only after
-     payment proofs have been moved out of the order docs so the load stays light. */
+  /* Orders listener — loads only the most recent 500 orders, newest first. This
+     is the always-on, live-updating window used by the floor, kitchen, customers
+     and the recent-order views. It is deliberately BOUNDED: on the free Firestore
+     plan the daily quota is 50,000 document READS, so loading the whole history on
+     every page load (across many staff devices) blows that limit and the whole app
+     stops loading. Older history is NOT loaded here — the Reports screen fetches a
+     chosen month/year ON DEMAND instead (see ctx.fetchRange), so those big reads
+     only happen when an admin actually opens a report, not on every visit. Offline
+     persistence (IndexedDB, see firebase.js) means repeat visits are served from
+     cache and only CHANGED orders are re-fetched, keeping daily reads low. */
   useEffect(() => {
     if (!FIREBASE_READY) return;
     let cancelled = false, unsub = null;
     authReady.then(() => {
       if (cancelled) return;
-      const base = [collection(db, "orders"), orderBy("q", "desc")];
-      const qy = ordersScope === "all" ? query(...base) : query(...base, limit(500));
+      const qy = query(collection(db, "orders"), orderBy("q", "desc"), limit(500));
       unsub = onSnapshot(qy, { includeMetadataChanges: true }, (snap) => {
         /* Skip the very first cached snapshot (it caused a flash of stale numbers);
            wait for real server data, then accept cached updates for offline use. */
@@ -907,7 +907,7 @@ export default function App() {
       }, (e) => { console.error("Firestore orders listen failed", e); });
     });
     return () => { cancelled = true; if (unsub) { try { unsub(); } catch (_) {} } };
-  }, [ordersScope]);
+  }, []);
 
   // Push meta changes (menu/inventory/purchases/requests/branchOpen) up to
   // Firestore. Orders and users are NOT pushed here — each of their own
@@ -998,55 +998,39 @@ export default function App() {
       .catch((e) => console.error("meta compaction failed (will compact on next save)", e));
   }, [tick, online]);
 
-  /* One-time move of OLD inline payment proofs out of the order docs and into the
-     "payproofs" collection, so the full order history can load fast. Runs once per
-     shop (guarded by a meta flag), only in an admin/manager session, in small
-     paged batches. It is idempotent — re-running simply finds nothing to move —
-     and it never deletes an order, only relocates its screenshot. When done (or
-     already done) it switches the orders listener to load the full history. */
+  /* Background clean-up: move any payment screenshots that are still sitting inside
+     order docs out into the "payproofs" collection, lightening the order history so
+     it loads faster next time. It works off the orders ALREADY loaded (no extra
+     reads), runs in small batches, is fully resumable across loads, idempotent, and
+     NEVER blocks the reports or deletes an order — it only relocates a screenshot.
+     As each order is lightened the live listener refreshes it, so the list of
+     orders-still-to-move shrinks to zero on its own. */
   useEffect(() => {
-    if (!FIREBASE_READY || !metaLoadedRef.current) return;
+    if (!FIREBASE_READY || proofMigrateRef.current) return;
     const staffAdmin = session && (session.role === "admin" || session.role === "manager");
     if (!staffAdmin) return;
-    const migrated = remoteMetaRef.current && remoteMetaRef.current.proofsMigrated;
-    if (migrated) { if (!loadAllRef.current) { loadAllRef.current = true; setOrdersScope("all"); } return; }
-    if (proofMigrateRef.current) return;
+    const pending = orders.filter((o) => orderProofList(o).length);   // still has an inline screenshot
+    if (!pending.length) return;
     proofMigrateRef.current = true;
     (async () => {
       try {
-        let last = null, moved = 0;
-        for (;;) {
-          const page = last
-            ? query(collection(db, "orders"), orderBy("q", "desc"), startAfter(last), limit(200))
-            : query(collection(db, "orders"), orderBy("q", "desc"), limit(200));
-          const snap = await getDocs(page);
-          if (snap.empty) break;
+        for (let i = 0; i < pending.length; i += 150) {              // 150 orders × 2 writes = 300 ops (< 500 batch cap)
+          const chunk = pending.slice(i, i + 150);
           const batch = writeBatch(db);
-          let ops = 0;
-          snap.docs.forEach((ds) => {
-            const o = ds.data();
-            const list = orderProofList(o);
-            if (list.length) {
-              batch.set(doc(db, "payproofs", o.id), sanitize(proofDocPayload(o)));
-              batch.update(doc(db, "orders", o.id), { hasProof: true, payProof: deleteField(), payProofs: deleteField() });
-              ops++; moved++;
-            }
+          chunk.forEach((o) => {
+            batch.set(doc(db, "payproofs", o.id), sanitize(proofDocPayload(o)));
+            batch.update(doc(db, "orders", o.id), { hasProof: true, payProof: deleteField(), payProofs: deleteField() });
           });
-          if (ops) await batch.commit();
-          last = snap.docs[snap.docs.length - 1].get("q");
-          if (snap.size < 200) break;
+          await batch.commit();
         }
-        await setDoc(doc(db, "hunza", "meta"), { proofsMigrated: true }, { merge: true });
-        if (remoteMetaRef.current) remoteMetaRef.current.proofsMigrated = true;
-        console.log("payment-proof migration complete; moved", moved, "proofs");
-        loadAllRef.current = true; setOrdersScope("all");
-        try { toast("Setup complete — full sales history is now loading.", "#29D3A6"); } catch (_) {}
+        console.log("lightened", pending.length, "orders — payment screenshots moved out");
       } catch (e) {
-        console.error("payment-proof migration failed (will retry next load)", e);
-        proofMigrateRef.current = false;   // allow a retry on the next load
+        console.error("proof clean-up failed (will retry next load)", e);
+      } finally {
+        proofMigrateRef.current = false;    // allow the next pass (resumable)
       }
     })();
-  }, [online, session]);
+  }, [orders, session]);
 
   /* On load, work out where the visitor should land:
      - `?b=<branch>&t=<table>` (or `&m=car`) → a scanned QR: open the order page
@@ -1740,7 +1724,28 @@ export default function App() {
     const m = {}; a.forEach((o, i) => (m[o.id] = i + 1)); return m;
   }, [orders]);
 
-  const ctx = { orders, queue, users, inventory, requests, menu, online, branchWaiters, lightestWaiter, branchRiders, lightestRider, activeCount, doneCountToday, myName: session ? session.name : "Staff",
+  /* Fetch orders in a time range ON DEMAND (for the Reports screen and the admin
+     dashboard totals), instead of keeping the whole history permanently loaded.
+     This is what keeps daily Firestore reads within the free plan: the big reads
+     happen only when an admin actually opens a report for a given month/year, and
+     the result is memoised for the session so re-opening the same period is free.
+     A one-time get also uses the local cache first, so repeat views across reloads
+     cost nothing unless the data changed. */
+  const fetchRange = async (startTs, endTs) => {
+    if (!FIREBASE_READY) return [];
+    const key = startTs + "-" + (endTs == null ? "" : endTs);
+    if (rangeCacheRef.current[key]) return rangeCacheRef.current[key];
+    try {
+      const parts = [collection(db, "orders"), where("createdAt", ">=", startTs)];
+      if (endTs != null) parts.push(where("createdAt", "<", endTs));
+      const snap = await getDocs(query(...parts));
+      const list = snap.docs.map((d) => d.data());
+      rangeCacheRef.current[key] = list;
+      return list;
+    } catch (e) { console.error("history fetch failed", e); return []; }
+  };
+
+  const ctx = { orders, queue, users, inventory, requests, menu, online, fetchRange, branchWaiters, lightestWaiter, branchRiders, lightestRider, activeCount, doneCountToday, myName: session ? session.name : "Staff",
     setStatus, markServed, markPreparing, markReady, riderStep, notifs, cancel, togglePriority, setDeliveryFee, attachPayment, setPaid, setUnpaid, addOrder, addItemsToOrder, clearUnprinted, editOrder, addUser, toggleUser, deleteUser,
     setSalary, addAdvance, paySalary, unpaySalary, addStock, restock, buyStock, purchases, addRequest, fulfillRequest, rejectRequest,
     addMenuItem, toggleMenuItem, toggleMenuBranch, deleteMenuItem, updateMenuItem, updateUser, updateInventory, deleteInventory, branchOpen, toggleBranch, hours, setHours, branchIsOpen, branchHidden, toggleBranchHidden, branchIsHidden, discount, setDiscount, addManualSale, editManualSale, setItemCost, deletePurchase, editPurchase,
@@ -3042,7 +3047,34 @@ function Manager({ ctx, isAdmin, myBranch, onPreview }) {
    a 7-day chart, money in vs out, tax collected, and per-staff daily activity. */
 function Dashboard({ ctx, branch, isAdmin }) {
   const inB = (o) => branch === "all" || o.branch === branch;
-  const orders = ctx.orders.filter(inB);
+  /* The live listener only holds the recent 500 orders — enough for ~5 days. For
+     accurate Today / Yesterday / Last-7 / This-Month figures we fetch the current
+     month (plus an 8-day lead-in so the 7-day chart is never cut off) ON DEMAND,
+     once, and merge it in. The full-year total is a bigger read, so it loads only
+     when the admin taps the "This Year" card — keeping daily reads within the free
+     plan. Everything is memoised for the session (ctx.fetchRange). */
+  const dNowYear = new Date().getFullYear();
+  const [recentHist, setRecentHist] = useState([]);
+  const [yearHist, setYearHist] = useState(null);     // null = not loaded yet
+  const [loadingYear, setLoadingYear] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    const start = Math.min(new Date(dNowYear, new Date().getMonth(), 1).getTime(), dayStart(now()) - 8 * DAY);
+    ctx.fetchRange(start, null).then((list) => { if (alive) setRecentHist(list); });
+    return () => { alive = false; };
+  }, []);
+  const loadYear = () => {
+    if (yearHist != null || loadingYear) return;
+    setLoadingYear(true);
+    ctx.fetchRange(new Date(dNowYear, 0, 1).getTime(), null).then((list) => { setYearHist(list); setLoadingYear(false); });
+  };
+  const orders = useMemo(() => {
+    const m = new Map();
+    recentHist.forEach((o) => m.set(o.id, o));
+    (yearHist || []).forEach((o) => m.set(o.id, o));
+    ctx.orders.forEach((o) => m.set(o.id, o));
+    return [...m.values()].filter(inB);
+  }, [ctx.orders, recentHist, yearHist, branch]);
   const purchases = (ctx.purchases || []).filter((p) => branch === "all" || p.branch === branch);
   const good = (o) => o.status !== "cancelled";
   /* Sales figures count only money actually received — an order counts toward
@@ -3096,7 +3128,9 @@ function Dashboard({ ctx, branch, isAdmin }) {
         <DashCard icon={Calendar} label="Yesterday" val={rs(sales(isYesterday))} sub={`${cnt(isYesterday)} orders`} c="#FFB22C" />
         <DashCard icon={BarChart3} label="Last 7 days" val={rs(sales(isLast7))} sub={`${cnt(isLast7)} orders`} c="#29D3A6" />
         <DashCard icon={Calendar} label="This Month" val={rs(monthSales)} sub={`${cnt(isThisMonth)} orders`} c="#5A9CFF" />
-        <DashCard icon={Calendar} label="This Year" val={rs(sales(isThisYear))} sub={`${cnt(isThisYear)} orders`} c="#9B8CFF" /></>}
+        {yearHist != null
+          ? <DashCard icon={Calendar} label="This Year" val={rs(sales(isThisYear))} sub={`${cnt(isThisYear)} orders`} c="#9B8CFF" />
+          : <DashCard icon={Calendar} label="This Year" val={loadingYear ? "…" : "Tap to load"} sub={loadingYear ? "loading…" : "full-year total"} c="#9B8CFF" onClick={loadYear} />}</>}
         {!isAdmin && <>
         <DashCard big icon={ShoppingBag} label="Today's Orders" val={cnt(isToday)} sub="handled today" c="#FF6B2C" />
         <DashCard icon={Clock} label="Active Now" val={orders.filter((o) => o.status !== "completed" && o.status !== "cancelled").length} sub="in progress" c="#FFB22C" />
@@ -3154,9 +3188,9 @@ function Dashboard({ ctx, branch, isAdmin }) {
     </>
   );
 }
-function DashCard({ icon: Icon, label, val, sub, c, big }) {
+function DashCard({ icon: Icon, label, val, sub, c, big, onClick }) {
   return (
-    <div className={"hz-dashcard" + (big ? " big" : "")}>
+    <div className={"hz-dashcard" + (big ? " big" : "") + (onClick ? " tap" : "")} onClick={onClick} role={onClick ? "button" : undefined}>
       <span className="hz-dashcard-ic" style={{ background: c + "22", color: c }}><Icon size={18} /></span>
       <div className="hz-dashcard-lbl">{label}</div>
       <div className="hz-dashcard-val" style={big ? { color: c } : {}}>{val}</div>
@@ -3804,21 +3838,46 @@ function ManagerOps({ ctx, branch, onPrint, isAdmin }) {
    member was paid. Every report can be printed / saved as PDF. */
 function Reports({ ctx, branch }) {
   const inB = (x) => branch === "all" || x.branch === branch;
-  const orders = ctx.orders.filter((o) => inB(o) && o.status !== "cancelled");
+  const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const nowYear = new Date().getFullYear();
+
+  const [cat, setCat] = useState("general");   // general | sales | items | stock | salaries
+  const [year, setYear] = useState(nowYear);
+  const [month, setMonth] = useState(-1);       // -1 = whole year, 0-11 = a month
+
+  /* The live listener only holds the recent 500 orders. For the reports we fetch
+     the SELECTED YEAR'S orders on demand (ctx.fetchRange), so older months show in
+     full — without permanently loading the whole history on every visit (which is
+     what blew the free-plan daily read limit). Re-selecting a year is free (cached). */
+  const [histOrders, setHistOrders] = useState([]);
+  const [loadingHist, setLoadingHist] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    setLoadingHist(true);
+    const start = new Date(year, 0, 1).getTime();
+    const end = new Date(year + 1, 0, 1).getTime();
+    ctx.fetchRange(start, end).then((list) => { if (alive) { setHistOrders(list); setLoadingHist(false); } });
+    return () => { alive = false; };
+  }, [year]);
+
+  /* Merge the fetched history with the live recent orders (live wins on conflict,
+     as it's the most up-to-date copy of an order), then filter to this branch. */
+  const allOrders = useMemo(() => {
+    const m = new Map();
+    histOrders.forEach((o) => m.set(o.id, o));
+    ctx.orders.forEach((o) => m.set(o.id, o));
+    return [...m.values()];
+  }, [ctx.orders, histOrders]);
+  const orders = allOrders.filter((o) => inB(o) && o.status !== "cancelled");
   const purchases = (ctx.purchases || []).filter(inB);
   const users = ctx.users.filter((u) => u.role !== "admin" && inB(u));
 
-  const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   const years = useMemo(() => {
-    const s = new Set([new Date().getFullYear()]);
-    orders.forEach((o) => s.add(new Date(o.createdAt).getFullYear()));
+    const s = new Set([nowYear, nowYear - 1]);
+    allOrders.forEach((o) => s.add(new Date(o.createdAt).getFullYear()));
     purchases.forEach((p) => s.add(new Date(p.date).getFullYear()));
     return [...s].sort((a, b) => b - a);
-  }, [orders, purchases]);
-
-  const [cat, setCat] = useState("general");   // general | sales | items | stock | salaries
-  const [year, setYear] = useState(years[0]);
-  const [month, setMonth] = useState(-1);       // -1 = whole year, 0-11 = a month
+  }, [allOrders, purchases]);
   const [itemPeriod, setItemPeriod] = useState("today"); // today|yesterday|week|month|year — used by the Items report
   // Manual day-sale entry (for days the system wasn't used)
   const [msOpen, setMsOpen] = useState(false);
@@ -3955,7 +4014,7 @@ function Reports({ ctx, branch }) {
 
       {/* Year + month filter */}
       <div className="hz-repfilter">
-        <div className="hz-repfilt-g"><span>Year</span><div className="hz-segt sm" style={{ margin: 0, flexWrap: "wrap" }}>{years.map((y) => <button key={y} className={year === y ? "on" : ""} onClick={() => setYear(y)}>{y}</button>)}</div></div>
+        <div className="hz-repfilt-g"><span>Year</span><div className="hz-segt sm" style={{ margin: 0, flexWrap: "wrap" }}>{years.map((y) => <button key={y} className={year === y ? "on" : ""} onClick={() => setYear(y)}>{y}</button>)}</div>{loadingHist && <span className="hz-proofloading" style={{ marginTop: 0, marginLeft: 8 }}><Clock size={11} /> {year} load ho raha…</span>}</div>
         {cat !== "general" && <div className="hz-repfilt-g"><span>Month</span>
           <select className="hz-repmonth" value={month} onChange={(e) => setMonth(+e.target.value)}>
             <option value={-1}>Whole year</option>
@@ -5309,6 +5368,8 @@ const CSS = `
 /* dashboard */
 .hz-dashrow{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:14px;}
 .hz-dashcard{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:15px;}
+.hz-dashcard.tap{cursor:pointer;border-style:dashed;}
+.hz-dashcard.tap:hover{border-color:var(--ember);}
 .hz-dashcard.big{background:linear-gradient(150deg,color-mix(in srgb,var(--ember) 14%,var(--surface)),var(--surface));border-color:color-mix(in srgb,var(--ember) 30%,var(--border));}
 .hz-dashcard-ic{display:inline-flex;padding:8px;border-radius:10px;margin-bottom:10px;}
 .hz-dashcard-lbl{font-size:12px;color:var(--muted);font-weight:600;}
