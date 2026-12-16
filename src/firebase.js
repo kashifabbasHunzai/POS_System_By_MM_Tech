@@ -1,5 +1,5 @@
 import { initializeApp } from "firebase/app";
-import { getFirestore } from "firebase/firestore";
+import { initializeFirestore, getFirestore, persistentLocalCache, persistentMultipleTabManager } from "firebase/firestore";
 import { getAuth, signInAnonymously, onAuthStateChanged } from "firebase/auth";
 
 const firebaseConfig = {
@@ -14,7 +14,24 @@ const firebaseConfig = {
 export const FIREBASE_READY = firebaseConfig.apiKey !== "YOUR_API_KEY";
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app);
+
+/* Offline persistence (IndexedDB cache). The app now loads the FULL order history
+   for Reports, so this is important: once a device has loaded the orders, repeat
+   visits are served from the local cache and only CHANGED documents are fetched
+   from the server — keeping page loads fast and Firestore reads well within the
+   free daily quota. persistentMultipleTabManager lets several open tabs share one
+   cache safely. If the browser can't provide IndexedDB, Firestore falls back to an
+   in-memory cache on its own, so this never blocks the app from running. */
+let _db;
+try {
+  _db = initializeFirestore(app, {
+    localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+  });
+} catch (e) {
+  console.error("Persistent cache unavailable, using default cache", e);
+  _db = getFirestore(app);
+}
+export const db = _db;
 export const auth = getAuth(app);
 
 export const authReady = new Promise((resolve) => {
