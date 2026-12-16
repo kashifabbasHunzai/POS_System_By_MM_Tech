@@ -9,7 +9,7 @@ import {
   Building2, Navigation, ShoppingCart, BarChart3, TrendingUp, Boxes, Calendar, Pencil, Info, Wifi, WifiOff,
 } from "lucide-react";
 import { db, FIREBASE_READY, authReady } from "./firebase";
-import { doc, collection, getDoc, getDocs, setDoc, updateDoc, deleteDoc, deleteField, onSnapshot, writeBatch, runTransaction, query, orderBy, limit } from "firebase/firestore";
+import { doc, collection, getDoc, getDocs, setDoc, updateDoc, deleteDoc, deleteField, onSnapshot, writeBatch, runTransaction, query, orderBy, limit, startAfter } from "firebase/firestore";
 
 // Firestore rejects `undefined` field values outright (throws synchronously).
 // Several order fields are intentionally undefined (e.g. `table` on a delivery
@@ -46,14 +46,43 @@ const stripMenuImages = (menu) => (menu || []).map((m) => {
   return out;
 });
 const metaForWrite = (current) => ({ ...current, menu: stripMenuImages(current.menu), menuVersion: MENU_VERSION });
-/* On read, put the built-in seed photo back for any seed item whose image we
-   stripped before writing, so the picture still appears. User-added dishes keep
-   whatever photoUrl they set. */
-const restoreMenuImages = (menu, seed) => (menu || []).map((m) => {
+/* On read, put each item's image back. Priority: an image already on the item →
+   an admin-uploaded image kept in the separate "menuimages" collection (imgMap)
+   → the built-in seed photo for seed items. This is what lets ADMIN-ADDED dishes
+   (which have no seed photo) keep their uploaded image, instead of going blank. */
+const restoreMenuImages = (menu, seed, imgMap) => (menu || []).map((m) => {
   if (m.img) return m;
+  if (imgMap && imgMap[m.id]) return { ...m, img: imgMap[m.id] };
   const s = (seed || []).find((x) => x.id === m.id);
   return s && s.img ? { ...m, img: s.img } : m;
 });
+/* The built-in seed photo for a menu id, if any. Used to tell an admin-uploaded
+   image (must be stored) apart from a seed image (already in the code). */
+const seedImgOf = (id) => { const s = SEED_MENU.find((x) => x.id === id); return s ? s.img : undefined; };
+
+/* ---- Payment proofs live OUTSIDE the order document ----
+   Online payment screenshots (base64) used to sit inside each order doc. Hundreds
+   of them made the orders collection huge and slow to load, and forced the old
+   500-order cap that broke the monthly Reports. Now each order doc only carries a
+   small `hasProof` flag; the actual screenshots live in a separate "payproofs"
+   document keyed by the order id, fetched only when staff open that order to
+   verify. So order docs stay tiny and the WHOLE history can load fast. */
+const orderHasProof = (o) => !!(o && (o.hasProof || o.payProof || (Array.isArray(o.payProofs) && o.payProofs.length)));
+const orderProofList = (o) => (Array.isArray(o.payProofs) && o.payProofs.length)
+  ? o.payProofs : (o.payProof ? [{ img: o.payProof }] : []);
+// Strip the heavy proof fields from an order before it is written to its doc.
+const stripOrderProof = (o) => {
+  const out = { ...o };
+  const had = orderHasProof(out);
+  delete out.payProof; delete out.payProofs;
+  if (had) out.hasProof = true;
+  return out;
+};
+// The payload stored in payproofs/{orderId}.
+const proofDocPayload = (o) => {
+  const list = orderProofList(o);
+  return { payProofs: list, payProof: list.length ? list[list.length - 1].img : null };
+};
 
 /* ================================================================== */
 /*  HUNZA SIZZLE — multi-branch restaurant system + online ordering    */
@@ -638,6 +667,14 @@ export default function App() {
   const [purchases, setPurchases] = useState(FIREBASE_READY ? [] : SEED_PURCHASES);
   const [requests, setRequests] = useState(FIREBASE_READY ? [] : SEED_REQUESTS);
   const [menu, setMenu] = useState(SEED_MENU);   // menu always seeds (77 items); DB overrides if newer
+  /* Admin-uploaded menu images, kept in their own "menuimages" collection (id → base64)
+     so they survive even though the meta doc itself never stores images. */
+  const [menuImgs, setMenuImgs] = useState({});
+  /* How many orders the live listener loads. "recent" (last 500) keeps customer and
+     floor-staff screens light and fast; "all" loads the FULL history and is switched
+     on for admin/manager once payment proofs have been moved out of the order docs,
+     so the monthly Reports and yearly totals are complete again. */
+  const [ordersScope, setOrdersScope] = useState("recent");
   const [branchOpen, setBranchOpen] = useState({ g91: true, i8: true });
   const [branchHidden, setBranchHidden] = useState({ g91: false, i8: false });
   /* Global promotional discount shown on every bill. `on` toggles it; `percent`
@@ -700,6 +737,9 @@ export default function App() {
      exactly like before — local-only demo data.                    */
   const remoteMetaRef = useRef(null);
   const metaLoadedRef = useRef(false);   // true once the server's meta doc has arrived — writes are gated on this
+  const menuImgWrittenRef = useRef({});  // ids whose image we've already saved to the menuimages collection (avoids re-writing)
+  const proofMigrateRef = useRef(false); // guards the one-time move of old inline payment proofs out of order docs
+  const loadAllRef = useRef(false);      // true once the orders listener has been switched to load the FULL history
 
   // Seed Firestore once (first device ever to connect) so every later
   // device — instead of generating its own random demo history — reads
@@ -764,29 +804,17 @@ export default function App() {
        immediately, with no refresh. */
     authReady.then(() => {
       if (cancelled) return;
-    /* Load only the most recent 500 orders, newest first. The app used to load
-       EVERY order from day one on every page load — and each online order can
-       carry a payment-screenshot image — so after a few months that was a large,
-       slow download and it ate into Firestore's daily read quota. 500 covers all
-       live/active work and recent history; older orders stay safely in the
-       database and are still counted in Reports' date-filtered views. */
-    const unsubOrders = onSnapshot(query(collection(db, "orders"), orderBy("q", "desc"), limit(500)), { includeMetadataChanges: true }, (snap) => {
-      /* Firestore serves a cached snapshot first (instant but possibly stale —
-         this caused the brief flash of old numbers like "73 dishes" on load),
-         then the fresh server snapshot. On the very FIRST delivery we skip the
-         cached one and wait for real server data, so the dashboard shows the
-         correct figures from the start instead of old cached ones. After that,
-         cached updates are fine (they keep the UI responsive offline). */
-      if (snap.metadata.fromCache && !ordersLoadedRef.current) return;
-      ordersLoadedRef.current = true;
-      const list = snap.docs.map((d) => d.data());
-      setOrders(list);
-      /* Keep the local counter at least as high as the biggest order number we
-         can see, so if the atomic transaction ever falls back to a local count
-         it still can't hand out a number that's already in use. */
-      const maxQ = list.reduce((m, o) => Math.max(m, o.q || 0), 0);
-      if (maxQ > qref.current) qref.current = maxQ;
-    }, (e) => { console.error("Firestore orders listen failed", e); });
+    /* Menu images live in their own "menuimages" collection (one tiny doc per
+       dish id → base64). Keeping them here, out of the meta doc, is what lets an
+       admin-uploaded dish photo persist AND keeps the meta doc well under the
+       1 MB limit. We merge them onto the menu as they arrive. */
+    const unsubMenuImgs = onSnapshot(collection(db, "menuimages"), (snap) => {
+      const map = {};
+      snap.docs.forEach((ds) => { const v = ds.data(); if (v && v.img) map[ds.id] = v.img; });
+      menuImgWrittenRef.current = { ...menuImgWrittenRef.current, ...map };   // never re-upload what we just loaded
+      setMenuImgs(map);
+      setMenu((prev) => prev.map((m) => (!m.img && map[m.id]) ? { ...m, img: map[m.id] } : m));
+    }, (e) => { console.error("Firestore menuimages listen failed", e); });
     /* Staff/users get the same one-document-per-record treatment as orders —
        they used to live as one array inside the shared "meta" doc, which
        meant two devices editing staff around the same moment could silently
@@ -823,7 +851,7 @@ export default function App() {
            writing the new menu back to Firestore, and this snapshot is just the
            stale one from before that write landed. Without this guard the old
            12-item menu would flash back over the new 77-item menu. */
-        if (d.menu && (d.menuVersion || 0) >= MENU_VERSION) setMenu(restoreMenuImages(d.menu, SEED_MENU));
+        if (d.menu && (d.menuVersion || 0) >= MENU_VERSION) setMenu(restoreMenuImages(d.menu, SEED_MENU, menuImgWrittenRef.current));
         /* CORE FIX for "deleted stock keeps coming back": once the shop is LIVE,
            the database is the single source of truth. If a field is missing or
            empty in the DB, we must show EMPTY — never fall back to the built-in
@@ -851,10 +879,35 @@ export default function App() {
       setOnline(true);
     }, (e) => { console.error("Firestore meta listen failed", e); });
       // Remember the unsubscribe handles so cleanup below can detach them.
-      unsubs = [unsubOrders, unsubUsers, unsubNotifs, unsubMeta];
+      unsubs = [unsubMenuImgs, unsubUsers, unsubNotifs, unsubMeta];
     });
     return () => { cancelled = true; unsubs.forEach((u) => { try { u(); } catch (_) {} }); };
   }, []);
+
+  /* Orders listener — in its OWN effect so it can switch window without tearing
+     down the others. "recent" = last 500 (fast, for the floor and customers);
+     "all" = the whole history (for admin/manager Reports), switched on only after
+     payment proofs have been moved out of the order docs so the load stays light. */
+  useEffect(() => {
+    if (!FIREBASE_READY) return;
+    let cancelled = false, unsub = null;
+    authReady.then(() => {
+      if (cancelled) return;
+      const base = [collection(db, "orders"), orderBy("q", "desc")];
+      const qy = ordersScope === "all" ? query(...base) : query(...base, limit(500));
+      unsub = onSnapshot(qy, { includeMetadataChanges: true }, (snap) => {
+        /* Skip the very first cached snapshot (it caused a flash of stale numbers);
+           wait for real server data, then accept cached updates for offline use. */
+        if (snap.metadata.fromCache && !ordersLoadedRef.current) return;
+        ordersLoadedRef.current = true;
+        const list = snap.docs.map((d) => d.data());
+        setOrders(list);
+        const maxQ = list.reduce((m, o) => Math.max(m, o.q || 0), 0);
+        if (maxQ > qref.current) qref.current = maxQ;
+      }, (e) => { console.error("Firestore orders listen failed", e); });
+    });
+    return () => { cancelled = true; if (unsub) { try { unsub(); } catch (_) {} } };
+  }, [ordersScope]);
 
   // Push meta changes (menu/inventory/purchases/requests/branchOpen) up to
   // Firestore. Orders and users are NOT pushed here — each of their own
@@ -899,11 +952,29 @@ export default function App() {
     writeMeta(1);
   }, [menu, inventory, purchases, requests, branchOpen, hours, branchHidden, discount]);
 
+  /* Persist admin-uploaded menu images to the separate "menuimages" collection.
+     The meta doc never stores images (to stay under 1 MB), so without this an
+     admin-added dish photo would be stripped on save and lost. We save only
+     NON-seed images we haven't saved yet — seed photos already live in the code,
+     and anything loaded from menuimages is pre-recorded in menuImgWrittenRef. */
+  useEffect(() => {
+    if (!FIREBASE_READY || !metaLoadedRef.current) return;
+    (menu || []).forEach((m) => {
+      if (!isHeavyImg(m.img)) return;
+      if (m.img === seedImgOf(m.id)) return;                 // a restored seed photo — don't store
+      if (menuImgWrittenRef.current[m.id] === m.img) return; // already saved this exact image
+      menuImgWrittenRef.current[m.id] = m.img;
+      setDoc(doc(db, "menuimages", m.id), sanitize({ img: m.img, at: now() }))
+        .then(() => setMenuImgs((p) => ({ ...p, [m.id]: m.img })))
+        .catch((e) => { console.error("menu image save failed", e); delete menuImgWrittenRef.current[m.id]; });
+    });
+  }, [menu]);
+
   /* One-time compaction: if the meta doc on the server still holds inline menu
-     images from older versions (the bloat that pushed it toward the 1 MB limit),
-     rewrite the menu once with images stripped so the document shrinks right away
-     — without waiting for the next edit. Runs a single time per load, only when
-     bloat is actually present, and only shrinks the doc (safe for live data). */
+     images (the bloat that pushed it toward the 1 MB limit), MOVE any admin image
+     into the menuimages collection first (so it's never lost), then rewrite the
+     menu with images stripped so the document shrinks. Seed photos are just
+     dropped (they're restored from code on load). Only shrinks the meta doc. */
   const compactedRef = useRef(false);
   useEffect(() => {
     if (!FIREBASE_READY || compactedRef.current || !metaLoadedRef.current) return;
@@ -912,11 +983,70 @@ export default function App() {
     const hasInlineImg = d.menu.some((m) => isHeavyImg(m.img));
     if (!hasInlineImg) { compactedRef.current = true; return; }
     compactedRef.current = true;
+    // Save any admin image still sitting inline in meta before we strip it.
+    d.menu.forEach((m) => {
+      if (isHeavyImg(m.img) && m.img !== seedImgOf(m.id) && menuImgWrittenRef.current[m.id] !== m.img) {
+        menuImgWrittenRef.current[m.id] = m.img;
+        setDoc(doc(db, "menuimages", m.id), sanitize({ img: m.img, at: now() }))
+          .then(() => setMenuImgs((p) => ({ ...p, [m.id]: m.img })))
+          .catch((e) => { console.error("menu image rescue failed", e); delete menuImgWrittenRef.current[m.id]; });
+      }
+    });
     const slimMenu = stripMenuImages(d.menu);
     setDoc(doc(db, "hunza", "meta"), sanitize({ menu: slimMenu, menuVersion: MENU_VERSION }), { merge: true })
       .then(() => { remoteMetaRef.current = { ...remoteMetaRef.current, menu: slimMenu }; console.log("meta compacted: menu images removed from DB"); })
       .catch((e) => console.error("meta compaction failed (will compact on next save)", e));
   }, [tick, online]);
+
+  /* One-time move of OLD inline payment proofs out of the order docs and into the
+     "payproofs" collection, so the full order history can load fast. Runs once per
+     shop (guarded by a meta flag), only in an admin/manager session, in small
+     paged batches. It is idempotent — re-running simply finds nothing to move —
+     and it never deletes an order, only relocates its screenshot. When done (or
+     already done) it switches the orders listener to load the full history. */
+  useEffect(() => {
+    if (!FIREBASE_READY || !metaLoadedRef.current) return;
+    const staffAdmin = session && (session.role === "admin" || session.role === "manager");
+    if (!staffAdmin) return;
+    const migrated = remoteMetaRef.current && remoteMetaRef.current.proofsMigrated;
+    if (migrated) { if (!loadAllRef.current) { loadAllRef.current = true; setOrdersScope("all"); } return; }
+    if (proofMigrateRef.current) return;
+    proofMigrateRef.current = true;
+    (async () => {
+      try {
+        let last = null, moved = 0;
+        for (;;) {
+          const page = last
+            ? query(collection(db, "orders"), orderBy("q", "desc"), startAfter(last), limit(200))
+            : query(collection(db, "orders"), orderBy("q", "desc"), limit(200));
+          const snap = await getDocs(page);
+          if (snap.empty) break;
+          const batch = writeBatch(db);
+          let ops = 0;
+          snap.docs.forEach((ds) => {
+            const o = ds.data();
+            const list = orderProofList(o);
+            if (list.length) {
+              batch.set(doc(db, "payproofs", o.id), sanitize(proofDocPayload(o)));
+              batch.update(doc(db, "orders", o.id), { hasProof: true, payProof: deleteField(), payProofs: deleteField() });
+              ops++; moved++;
+            }
+          });
+          if (ops) await batch.commit();
+          last = snap.docs[snap.docs.length - 1].get("q");
+          if (snap.size < 200) break;
+        }
+        await setDoc(doc(db, "hunza", "meta"), { proofsMigrated: true }, { merge: true });
+        if (remoteMetaRef.current) remoteMetaRef.current.proofsMigrated = true;
+        console.log("payment-proof migration complete; moved", moved, "proofs");
+        loadAllRef.current = true; setOrdersScope("all");
+        try { toast("Setup complete — full sales history is now loading.", "#29D3A6"); } catch (_) {}
+      } catch (e) {
+        console.error("payment-proof migration failed (will retry next load)", e);
+        proofMigrateRef.current = false;   // allow a retry on the next load
+      }
+    })();
+  }, [online, session]);
 
   /* On load, work out where the visitor should land:
      - `?b=<branch>&t=<table>` (or `&m=car`) → a scanned QR: open the order page
@@ -963,6 +1093,15 @@ export default function App() {
   const lightestRider = (b) => { const ws = branchRiders(b); return ws.length ? [...ws].sort((x, y) => activeCount(x) - activeCount(y))[0] : "Unassigned"; };
 
   const updateOrderDoc = (id, patch) => { if (FIREBASE_READY) updateDoc(doc(db, "orders", id), sanitize(patch)).catch((e) => console.error("Firestore order update failed", e)); };
+  /* Write a new order document, keeping any payment screenshot OUT of it: the doc
+     gets a small `hasProof` flag, and the screenshot goes to payproofs/{id}. This
+     is what keeps order docs tiny so the whole history can load quickly. */
+  const writeOrderDoc = (o) => {
+    if (!FIREBASE_READY) return;
+    const clean = stripOrderProof(o);
+    setDoc(doc(db, "orders", o.id), sanitize(clean)).catch((e) => console.error("Firestore order write failed", e));
+    if (clean.hasProof) setDoc(doc(db, "payproofs", o.id), sanitize(proofDocPayload(o))).catch((e) => console.error("Firestore payproof write failed", e));
+  };
 
   const setStatus = (id, dir) => {
     const o = orders.find((x) => x.id === id); if (!o) return;
@@ -1256,7 +1395,7 @@ export default function App() {
   };
   /* Customer pays online after the fee is set: attaches their screenshot and the
      order moves from "awaiting" to "pending" (staff still verify the money). */
-  const attachPayment = (id, proof) => {
+  const attachPayment = async (id, proof) => {
     const o = orders.find((x) => x.id === id); if (!o) return;
     // Record the full current total as covered, so if more items are added later
     // we again only ask for the new difference.
@@ -1264,13 +1403,21 @@ export default function App() {
     /* Keep EVERY screenshot the customer sends, not just the latest. A customer
        may pay in two parts (e.g. the order, then a balance after an item was
        added), and staff need to see all the proofs to verify the full amount.
-       We append to payProofs[]; payProof (single) is kept as the most recent for
-       older code paths and any pre-existing orders. */
-    const prev = Array.isArray(o.payProofs) ? o.payProofs : (o.payProof ? [o.payProof] : []);
+       The screenshots live in payproofs/{id} (out of the order doc), so pull any
+       existing ones from there first, then append this new one. */
+    let prev = orderProofList(o);
+    if (FIREBASE_READY) {
+      try { const snap = await getDoc(doc(db, "payproofs", id)); if (snap.exists() && Array.isArray(snap.data().payProofs)) prev = snap.data().payProofs; } catch (e) { console.error("read existing proofs failed", e); }
+    }
     const payProofs = [...prev, { img: proof, at: now(), amount: o.paidAmount != null ? Math.max(0, covered - o.paidAmount) : covered }];
-    const patch = { payProofs, payProof: proof, payment: "pending", paidAmount: covered, custMsg: "Payment screenshot received — thank you! We'll confirm it shortly." };
-    if (FIREBASE_READY) updateOrderDoc(id, patch);
-    else setOrders((prev2) => prev2.map((x) => x.id === id ? { ...x, ...patch } : x));
+    // The order doc only carries the flag + amount; the screenshots go to payproofs/{id}.
+    const orderPatch = { payment: "pending", paidAmount: covered, hasProof: true, custMsg: "Payment screenshot received — thank you! We'll confirm it shortly." };
+    if (FIREBASE_READY) {
+      setDoc(doc(db, "payproofs", id), sanitize({ payProofs, payProof: proof })).catch((e) => console.error("payproof write failed", e));
+      updateOrderDoc(id, orderPatch);
+    }
+    // Keep the screenshot on the in-memory order too, so staff see it instantly.
+    setOrders((prev2) => prev2.map((x) => x.id === id ? { ...x, ...orderPatch, payProofs, payProof: proof } : x));
     pushNotif({ roles: ["admin", "manager", "cashier"], branch: o.branch }, `💳 Payment screenshot received for #${o.q} — verify`, "#5A9CFF");
     toast("Payment screenshot sent — thank you!", "#29D3A6");
   };
@@ -1352,7 +1499,7 @@ export default function App() {
          reconcile this same document a moment later. If the write fails the
          order still shows locally and we log the error. */
       setOrders((prev) => prev.some((x) => x.id === o.id) ? prev : [...prev, o]);
-      setDoc(doc(db, "orders", o.id), sanitize(o)).catch((e) => console.error("Firestore order write failed", e));
+      writeOrderDoc(o);
     } else {
       setOrders((prev) => [...prev, o]);
     }
@@ -1503,7 +1650,7 @@ export default function App() {
       items: [{ name: "Day total (manual entry)", qty: 1, price: amt }],
       fee: 0, tax: 0, createdAt: ts,
     };
-    if (FIREBASE_READY) setDoc(doc(db, "orders", o.id), sanitize(o)).catch((e) => console.error("manual sale write failed", e));
+    writeOrderDoc(o);
     setOrders((p) => [...p, o]);
     toast(`Manual sale added · ${rs(amt)} (${branchName(branch)})`, "#29D3A6");
     return true;
@@ -3027,12 +3174,26 @@ function DashCard({ icon: Icon, label, val, sub, c, big }) {
    that opens full-size when tapped, so admin/manager can verify the transfer. */
 function ProofView({ o, q }) {
   const [big, setBig] = useState(null);   // index of the screenshot open in the lightbox
-  /* Gather every payment screenshot for this order. New orders store them in
-     payProofs[] (with time + amount); older orders had a single payProof. */
-  const proofs = Array.isArray(o.payProofs) && o.payProofs.length
-    ? o.payProofs
-    : (o.payProof ? [{ img: o.payProof }] : []);
-  if (!proofs.length) return null;
+  /* Screenshots live in payproofs/{id}, out of the order doc. If the order object
+     already carries them (just attached, or an old un-migrated order) use those;
+     otherwise, when it only has the `hasProof` flag, fetch them on demand. */
+  const inline = orderProofList(o);
+  const [fetched, setFetched] = useState(inline);
+  const [loading, setLoading] = useState(false);
+  useEffect(() => {
+    if (inline.length) { setFetched(inline); return; }
+    if (!o.hasProof || !FIREBASE_READY) return;
+    let alive = true; setLoading(true);
+    getDoc(doc(db, "payproofs", o.id)).then((snap) => {
+      if (!alive) return;
+      const d = snap.exists() ? snap.data() : null;
+      const ps = d && Array.isArray(d.payProofs) && d.payProofs.length ? d.payProofs : (d && d.payProof ? [{ img: d.payProof }] : []);
+      setFetched(ps); setLoading(false);
+    }).catch((e) => { console.error("load payproof failed", e); if (alive) setLoading(false); });
+    return () => { alive = false; };
+  }, [o.id, o.hasProof, inline.length]);
+  const proofs = fetched;
+  if (!proofs.length) return loading ? <div className="hz-proofloading"><Receipt size={11} /> Loading payment screenshot…</div> : null;
   return (
     <>
       <div className="hz-prooflist">
@@ -3567,7 +3728,7 @@ function ManagerOps({ ctx, branch, onPrint, isAdmin }) {
                                   <span className={"hz-pay " + o.payment}>{o.payment === "paid" ? "Paid" : o.payment === "pending" ? "Verify payment" : o.payment === "awaiting" ? "Awaiting payment" : "Unpaid"}</span>
                                   {ACTIVE(o.status) && <span className="hz-eta">ETA {etaMins(o)}m</span>}
                                 </div>
-                                {(o.payProof || (o.payProofs && o.payProofs.length > 0)) && <ProofView o={o} q={o.q} />}
+                                {(o.hasProof || o.payProof || (o.payProofs && o.payProofs.length > 0)) && <ProofView o={o} q={o.q} />}
                                 <div className="hz-otr-quickacts">
                                   <button className="hz-printbtn" onClick={() => doPrint(o)}><Receipt size={13} />{o.status === "new" ? "Print" : "Re-print"}</button>
                                   <button className={"hz-mini" + (o.priority ? " active" : "")} title="Priority" onClick={() => ctx.togglePriority(o.id)}><Star size={13} /></button>
@@ -3600,7 +3761,7 @@ function ManagerOps({ ctx, branch, onPrint, isAdmin }) {
               <div className="hz-mhead"><span className="hz-tq"><Hash size={12} />{o.q}</span><OrderBadge o={o} /><Badge s={o.status} sm /><BranchTag b={o.branch} />{ACTIVE(o.status) && <span className="hz-qpos">Q#{ctx.queue[o.id]}</span>}{(o.source === "qr" || o.source === "online" || o.source === "car") && <span className="hz-srctag">{o.source}</span>}<span className={"hz-pay " + o.payment}>{o.payment === "paid" ? "Paid" : o.payment === "pending" ? "Verify payment" : o.payment === "awaiting" ? "Awaiting payment" : "Unpaid"}</span></div>
               <div className="hz-mmeta"><span><T.icon size={12} />{T.label}</span><span><User size={12} />{o.customer}</span><span>{del ? <Bike size={12} /> : <Users size={12} />}{o.waiter}</span><span><Clock size={12} />{clock(o.createdAt)}</span></div>
               <div className="hz-mitems">{o.items.map((i) => `${i.qty}× ${i.name}`).join(" · ")}</div>
-              {(o.payProof || (o.payProofs && o.payProofs.length > 0)) && <ProofView o={o} q={o.q} />}
+              {(o.hasProof || o.payProof || (o.payProofs && o.payProofs.length > 0)) && <ProofView o={o} q={o.q} />}
               <div className="hz-mfoot"><b>{rs(grand(o))}</b>{ACTIVE(o.status) && <span className="hz-eta">ETA {etaMins(o)}m</span>}
                 <div className="hz-macts">
                   <button className="hz-printbtn" onClick={() => doPrint(o)}><Receipt size={13} />{o.status === "new" ? "Print" : "Re-print"}</button>
@@ -5067,6 +5228,7 @@ const CSS = `
 .hz-payinfo-amt{display:flex;justify-content:space-between;align-items:center;border-top:1px dashed var(--border);margin-top:4px;padding-top:8px;font-size:13px;}
 .hz-payinfo-amt b{color:var(--ember);font-weight:800;font-size:16px;}
 .hz-payproof{display:block;cursor:pointer;margin-top:4px;}
+.hz-proofloading{display:flex;align-items:center;gap:6px;margin-top:6px;color:var(--muted);font-size:11px;font-weight:600;}
 .hz-proof-ph{display:flex;flex-direction:column;align-items:center;gap:6px;padding:16px;border:1.5px dashed var(--border);border-radius:11px;color:var(--muted);font-size:12px;font-weight:600;text-align:center;transition:.15s;}
 .hz-proof-ph:hover{border-color:var(--ember);color:var(--ember);}
 .hz-proof-done{display:flex;align-items:center;gap:10px;padding:8px;border:1px solid var(--jade);border-radius:11px;background:color-mix(in srgb,var(--jade) 8%,transparent);}
